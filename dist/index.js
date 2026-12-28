@@ -3,6 +3,7 @@ import { readConfig, resolveStatePath, resolveVaultPath } from "./lib/config.js"
 import { registerFilterCommand, registerGuidance } from "./lib/control.js";
 import { SensitiveFilterEngine } from "./lib/engine.js";
 import { installLlmTransportProxy } from "./lib/network.js";
+import { resolveRootSessionId } from "./lib/sessions.js";
 import { ToggleStore } from "./lib/toggles.js";
 import { DEFAULT_SESSION_KEY, TableStore } from "./lib/vault.js";
 const name = "dsh-filterer";
@@ -43,7 +44,10 @@ function apply(ctx, rawConfig) {
     }
     return void 0;
   };
-  const sessionKeyOf = (options) => sessionIdOf(options) ?? DEFAULT_SESSION_KEY;
+  const sessionKeyOf = (options) => {
+    const sessionId = sessionIdOf(options);
+    return sessionId === void 0 ? DEFAULT_SESSION_KEY : resolveRootSessionId(ctx, sessionId);
+  };
   const shouldFilter = (options) => {
     const config = refreshConfig();
     const explicit = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : void 0;

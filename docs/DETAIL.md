@@ -70,14 +70,14 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 ## 4. 占位符与持久化
 
 - ID 格式：没有类别、序号或前缀，命中内容替换为随机组合的 PUA 字符 ID。默认字母表为 `U+E000–U+E03F` 的 64 个 BMP 私用区字符（DeepSeek V4.1 / V3 中每个字符均为 2 tokens）。同一原文在同一会话表中始终复用同一 ID；已包含 PUA 序列的文本再次脱敏保持幂等。
-- 每会话一张表：`TableStore` 以 `sessionId`（无 `sessionId` 时用 `__default__`）维护独立的 `ID → 原文` 表。还原时先查当前会话表，再按顺序查其他表，因此 fork 或跨会话粘贴的旧 ID 仍可还原。表持久化在 `vault.json` 的 `tables` 下。
+- 每个根会话一张表：`TableStore` 以根会话 ID（无 `sessionId` 时用 `__default__`）维护独立的 `ID → 原文` 表。`resolveRootSessionId` 沿 `SessionHeader.parentSession` 追溯（优先 `ctx.get('sessions').get(id)`，其次 `ctx.get('agents').get(id).session`），到无父会话或父会话不可解析时停止；循环父链也会被 `seen` 集合截断。主代理、fork 与子代理因此共享同一张表。还原时先查当前根会话表，再按顺序查其他表，因此跨根会话粘贴的旧 ID 仍可还原。表持久化在 `vault.json` 的 `tables` 下。
 - 建表长度：`chooseIdLength(itemCount, hasRules)` 选择最小的 `k`，使 `64^k ≥ max(64, 4 × itemCount)`；只要启用了规则（含示例规则）就把目标容量提高到至少 `64^2 = 4096`，因为正则可能匹配出很多不同值。无规则且字面词 ≤16 个时 `k=1`（ID 2 tokens）；17–1024 个条目或启用规则时 `k=2`（4 tokens）；更多时 `k=3`（6 tokens）。
 - 表增长：当前代容量用尽后，保留的 PUA 转义字符 `U+E06C` 开启下一代；第 `g` 代 ID 为 `g` 个转义字符加 `k+g` 个随机字母表字符，总长 `k+2g`。整个 ID 集合前缀无关，因此连续 ID 与流式分片都能无歧义解析，旧 ID 不重新编号。
 - 分词成本（V4.1 与 V3 一致）：1 个低成本 PUA 字符 2 tokens，2 个字符 4 tokens，3 个字符 6 tokens；`§term1` 为 3 tokens，旧原型 `DSHFILTER_<24 hex>` 为 13–17 tokens。BMP 私用区共 6400 个字符，其中只有 212 个是 2 tokens，其余 6188 个是 3 tokens；因此默认只使用 `U+E000–U+E03F` 这 64 个低成本字符。私用区字符没有标准字形，部分字体会显示为方框或空白。
 - 插件只支持这一种随机 PUA ID 格式；`DSHFILTER_` / `DSH_SECRET_`、旧的 `§<类别><序号>`、`U+E000term1` 等带类别/序号的格式都不再被识别、保护或加载，vault 中出现这类条目会被视为无效条目并拒绝加载。
 - **不会发生“ID 套 ID”**：脱敏前会保护所有 BMP PUA 字符序列（`U+E000–U+F8FF`），即使某个 ID 不在当前表中。因此 `password = "..."`、`token@example.com`、`token.txt` 等不会再被用户规则二次替换；未知的 PUA 字符串也不会进入表。
 - 多行敏感值按行拆分 ID，保留换行符与空行，行数不变。
-- `vault.json` 保存每会话的 `idLength`、`generation` 与 `entries`（明文 ID → 原文），原子写入并尽力设置仅当前用户可访问权限；损坏、旧格式或非法 ID 会拒绝加载，不静默覆盖。vault 位于工作区之外（profile 数据目录）。
+- `vault.json` 保存每个根会话的 `idLength`、`generation` 与 `entries`（明文 ID → 原文），原子写入并尽力设置仅当前用户可访问权限；损坏、旧格式或非法 ID 会拒绝加载，不静默覆盖。vault 位于工作区之外（profile 数据目录）。
 - 一次模型请求的脱敏使用批处理，只在结束时写盘一次；`persist: false` 时表仅在内存中，进程重启后旧 ID 无法还原。
 
 ## 5. 每个会话 / 工作区开关
@@ -123,5 +123,5 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 
 - 源码位于 `src/index.ts`、`src/lib/*.ts` 与 `src/client/index.ts`，使用 TypeScript strict 模式。
 - `scripts/build.mjs` 调用 esbuild：Host 源码编译为 `dist/**/*.js`（ESM + sourcemap），客户端源码打包为 `dist/client.js`（IIFE，React 与 `@deepseek-ai/dsh-client-ui-primitives/client` 由页面通过 loader 的 `require` 提供，均为 external、不打包副本；构建后会把 esbuild 重命名的 `require2` 参数恢复为 `require`，并把 primitives 的 require 统一为单引号）。`package.json` 的 `exports["."]` 指向 `dist/index.js`，`exports["./client"]` 指向 `dist/client.js`。
-- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 52 项回归测试）。
+- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 54 项回归测试）。
 - 运行时没有第三方依赖；`typescript`、`esbuild`、`@types/node`、`@types/react` 仅作为 devDependencies。修改 `src/` 后需重新构建，`npm pack` 的 `prepack` 也会自动构建。

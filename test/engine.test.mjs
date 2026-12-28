@@ -7,6 +7,7 @@ import test from 'node:test'
 import { normalizeConfig, readConfig } from '../dist/lib/config.js'
 import { EXAMPLE_RULES, SensitiveFilterEngine, editorRules } from '../dist/lib/engine.js'
 import { chooseIdLength, PuaTokenTable, PUA_ESCAPE, PUA_ALPHABET_SIZE } from '../dist/lib/pua.js'
+import { resolveRootSessionId } from '../dist/lib/sessions.js'
 import { TableStore } from '../dist/lib/vault.js'
 
 function tempVault(t) {
@@ -263,6 +264,35 @@ test('ID length scales with the configured sensitive item count', () => {
   assert.equal(chooseIdLength(1025, false), 3)
   assert.equal(chooseIdLength(1, true), 2)
   assert.equal(chooseIdLength(10, true), 2)
+})
+
+test('resolveRootSessionId walks parentSession to the root and handles missing or cyclic parents', () => {
+  const sessions = new Map([
+    ['main', { header: {} }],
+    ['child', { header: { parentSession: 'main' } }],
+    ['grandchild', { header: { parentSession: 'child' } }],
+    ['orphan', { header: { parentSession: 'missing' } }],
+    ['cycle-a', { header: { parentSession: 'cycle-b' } }],
+    ['cycle-b', { header: { parentSession: 'cycle-a' } }],
+  ])
+  const ctx = {
+    get(name) {
+      return name === 'sessions' ? { get: id => sessions.get(id) } : undefined
+    },
+  }
+  assert.equal(resolveRootSessionId(ctx, 'main'), 'main')
+  assert.equal(resolveRootSessionId(ctx, 'child'), 'main')
+  assert.equal(resolveRootSessionId(ctx, 'grandchild'), 'main')
+  assert.equal(resolveRootSessionId(ctx, 'orphan'), 'missing')
+  assert.equal(resolveRootSessionId(ctx, 'unknown'), 'unknown')
+  assert.equal(resolveRootSessionId(ctx, 'cycle-a'), 'cycle-a')
+
+  const agentsOnly = {
+    get(name) {
+      return name === 'agents' ? { get: id => ({ session: sessions.get(id) }) } : undefined
+    },
+  }
+  assert.equal(resolveRootSessionId(agentsOnly, 'grandchild'), 'main')
 })
 
 test('store rejects malformed files and old formats', (t) => {

@@ -4,6 +4,7 @@ import type { Config } from './lib/config.js'
 import { registerFilterCommand, registerGuidance } from './lib/control.js'
 import { SensitiveFilterEngine } from './lib/engine.js'
 import { installLlmTransportProxy } from './lib/network.js'
+import { resolveRootSessionId } from './lib/sessions.js'
 import { ToggleStore } from './lib/toggles.js'
 import { DEFAULT_SESSION_KEY, TableStore } from './lib/vault.js'
 
@@ -67,7 +68,10 @@ export function apply(ctx: any, rawConfig?: unknown): void {
     }
     return undefined
   }
-  const sessionKeyOf = (options: any): string => sessionIdOf(options) ?? DEFAULT_SESSION_KEY
+  const sessionKeyOf = (options: any): string => {
+    const sessionId = sessionIdOf(options)
+    return sessionId === undefined ? DEFAULT_SESSION_KEY : resolveRootSessionId(ctx, sessionId)
+  }
   const shouldFilter = (options: any): boolean => {
     const config = refreshConfig()
     const explicit = typeof options?.sessionId === 'string' && options.sessionId.length > 0 ? options.sessionId : undefined

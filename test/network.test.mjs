@@ -328,6 +328,34 @@ test('guidance is injected only for sessions where filtering is enabled', (t) =>
   assert.equal(sections[0].text({ session: { id: 's2' } }), '')
 })
 
+test('main, fork and subagent sessions share the root session table', async (t) => {
+  const { llm, seen } = createFakeLlm()
+  const { ctx, cleanups, sessions } = createNetworkContext(llm)
+  t.after(() => { for (const dispose of cleanups.reverse()) dispose() })
+  const directory = tempDir(t)
+  const vaultPath = path.join(directory, 'vault.json')
+  const statePath = path.join(directory, 'state.json')
+  sessions.set('main', { header: {} })
+  sessions.set('fork', { header: { parentSession: 'main' } })
+  sessions.set('subagent', { header: { parentSession: 'fork' } })
+  apply(ctx, networkConfig({ persist: true, vaultPath, statePath, sensitiveWords: ['SECRET'] }))
+
+  for (const sessionId of ['main', 'fork', 'subagent']) {
+    await collect(llm.stream({
+      provider: 'p',
+      model: 'm',
+      sessionId,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'SECRET' }] }],
+    }))
+  }
+  assert.equal(seen.length, 3)
+  const texts = seen.map(item => item.messages[0].content[0].text)
+  assert.ok(texts.every(text => text === texts[0]))
+  assert.match(texts[0], /^[\uE000-\uE03F]+$/)
+  const data = JSON.parse(fs.readFileSync(vaultPath, 'utf8'))
+  assert.deepEqual(Object.keys(data.tables), ['main'])
+})
+
 test('restoreStream restores split tool-call argument tokens with JSON escaping', async () => {
   const { engine } = makeEngine({ sensitiveWords: ['SECRET', 'fixture.txt', 'dsh-filterer', 'test-live'] })
   const originalPath = 'C:\\code\\dsh-filterer\\test-live\\fixture.txt'
@@ -482,6 +510,7 @@ function createNetworkContext(llm) {
   const sections = []
   const agents = new Map()
   const workspaces = new Map()
+  const sessions = new Map()
   const ctx = {
     llm,
     logger: () => ({ warn() {} }),
@@ -491,6 +520,9 @@ function createNetworkContext(llm) {
       }
       if (name === 'workingDirectory') {
         return { get: session => workspaces.get(session?.id) }
+      }
+      if (name === 'sessions') {
+        return { get: id => sessions.get(id) }
       }
       return undefined
     },
@@ -532,7 +564,7 @@ function createNetworkContext(llm) {
       }
     },
   }
-  return { ctx, cleanups, commands, sections, agents, workspaces, listeners }
+  return { ctx, cleanups, commands, sections, agents, workspaces, sessions, listeners }
 }
 
 function networkConfig(overrides = {}) {
