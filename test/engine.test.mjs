@@ -89,6 +89,25 @@ test('literal matching honors case sensitivity and preserves each matched spelli
   assert.equal(sensitive.restore(sensitiveResult.text), 'alice and ALICE and Alice')
 })
 
+test('short literal words embedded in longer words round-trip (test word: ass)', (t) => {
+  const { engine } = makeEngine(t, { sensitiveWords: ['ass'] })
+  const original = 'assistant class ass ASS'
+  const result = engine.redact(original)
+  assert.equal(result.changed, true)
+  assert.equal(result.text.includes('ass'), false)
+  assert.ok(result.text.endsWith(' ASS'))
+  assert.equal(engine.restore(result.text), original)
+
+  const whole = makeEngine(t, {
+    sensitiveWords: [],
+    rules: [{ name: 'whole-word', pattern: '\\bass\\b', flags: 'g' }],
+  }).engine
+  const wholeResult = whole.redact(original)
+  assert.ok(wholeResult.text.includes('assistant'))
+  assert.ok(wholeResult.text.includes('class'))
+  assert.equal(whole.restore(wholeResult.text), original)
+})
+
 test('no sensitive-value detection rules are built in by default', (t) => {
   const { engine, tables } = makeEngine(t)
   const original = [

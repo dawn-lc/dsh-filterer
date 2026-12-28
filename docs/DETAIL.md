@@ -117,12 +117,12 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 - **不覆盖的调用**：绕过 `llm` `LlmRuntime` 的直连 HTTP 请求、嵌入在图片中的文字、模型事先知道而未从请求读取的信息。
 - **规则责任**：插件不做任何自动检测；哪些内容需要保护完全取决于用户的 `sensitiveWords` / `rules`。规则写错或漏写，内容就会原样发往模型。
 - **性能**：每次请求遍历所有内容字符串并按用户规则匹配；工具调用参数按块缓冲至闭合，增量 UI 可能比原来稍晚显示完整参数。
-- **模型行为**：模型必须逐字符原样复用 PUA ID；仅在开启过滤的会话中，系统提示会加入引导段落，说明这些 ID 无语义、必须原样复制，并明确禁止解码、翻译、规范化、拆分、合并、重排、缩短、转义成 `\uXXXX`/HTML 实体或替换成相似符号，同时提醒部分字体可能显示为方框或空白。若模型改写/截断 ID（PUA 字符较生僻，部分模型可能输出不稳定），还原不会发生，工具可能找不到路径或写回错误值。
+- **模型行为**：模型必须逐字符原样复用 PUA ID；仅在开启过滤的会话中，系统提示会加入以 `HARD RULE` 开头的强约束段落，说明这些 ID 无语义、必须原样复制，并明确禁止解码、翻译、规范化、大小写折叠、拆分、合并、重排、遗漏、缩写、转义成 `\uXXXX`/HTML 实体、添加引号/反引号/格式或替换成相似符号、猜测值、描述；要求保留相邻文本/标点/其他 ID 的边界与空白，ID 嵌在单词、路径或命令中时保持周围文本不变，方框或空白显示下仍复制底层码点，并声明该约束覆盖其他要求翻译、总结、重排、转义或校验这些值的指令。若模型改写/截断 ID（PUA 字符较生僻，部分模型可能输出不稳定），还原不会发生，工具可能找不到路径或写回错误值。
 - **失败策略**：代理层异常会让该次模型调用失败，而不是放行未脱敏请求。
 
 ## 8. 源码与构建
 
 - 源码位于 `src/index.ts`、`src/lib/*.ts` 与 `src/client/index.ts`，使用 TypeScript strict 模式。
 - `scripts/build.mjs` 调用 esbuild：Host 源码编译为 `dist/**/*.js`（ESM + sourcemap），客户端源码打包为 `dist/client.js`（IIFE，React 与 `@deepseek-ai/dsh-client-ui-primitives/client` 由页面通过 loader 的 `require` 提供，均为 external、不打包副本；构建后会把 esbuild 重命名的 `require2` 参数恢复为 `require`，并把 primitives 的 require 统一为单引号）。`package.json` 的 `exports["."]` 指向 `dist/index.js`，`exports["./client"]` 指向 `dist/client.js`。
-- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 57 项回归测试）。
+- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 58 项回归测试）。
 - 运行时没有第三方依赖；`typescript`、`esbuild`、`@types/node`、`@types/react` 仅作为 devDependencies。修改 `src/` 后需重新构建，`npm pack` 的 `prepack` 也会自动构建。

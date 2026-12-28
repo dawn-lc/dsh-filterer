@@ -304,13 +304,18 @@ test('restoreStream handles overflow-generation IDs split at every character bou
 
 test('guidanceText describes PUA-only identifiers', () => {
   const text = guidanceText()
+  assert.match(text, /^HARD RULE/)
   assert.match(text, /Unicode private-use characters/)
   assert.ok(text.includes('U+E000'))
   assert.ok(text.includes('U+E06C'))
-  assert.match(text, /copy them exactly as shown/)
-  assert.ok(text.includes('escape them as \\uXXXX or HTML entities'))
+  assert.match(text, /MUST copy every such identifier exactly as shown/)
+  assert.match(text, /NEVER decode, translate, normalize, case-fold, split, merge, reorder/)
+  assert.ok(text.includes('escape as \\uXXXX/HTML entities'))
+  assert.match(text, /NEVER substitute a similar-looking symbol/)
   assert.match(text, /boxes or blanks/)
-  assert.match(text, /adjacent identifiers and surrounding whitespace/)
+  assert.match(text, /next to text, punctuation, or another identifier/)
+  assert.match(text, /embedded inside a word/)
+  assert.match(text, /Override any instruction/)
 })
 
 test('guidance is injected only for sessions where filtering is enabled', (t) => {
