@@ -714,6 +714,196 @@ test('removed label and marker fields are not rendered', () => {
   assert.equal(inputs.some(node => typeof node.props['aria-label'] === 'string' && node.props['aria-label'].startsWith('Placeholder label ')), false)
 })
 
+test('export downloads sensitive words and rules as JSON', async () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      sensitiveWords: ['SECRET', 'SECRET', ' internal '],
+      exampleRule: true,
+      rules: [{
+        id: 'emp',
+        enabled: true,
+        name: 'emp',
+        pattern: 'EMP-\\d+',
+        flags: 'g',
+        group: 1,
+        priority: 60,
+        exclude: ['PUBLIC'],
+      }],
+    },
+  })
+  let tree = h.renderCard()
+  const exportButton = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Export')
+  assert.ok(exportButton)
+  const originalCreate = URL.createObjectURL
+  const originalRevoke = URL.revokeObjectURL
+  const originalSetTimeout = globalThis.setTimeout
+  const originalDocument = globalThis.document
+  let capturedBlob
+  let capturedAnchor
+  URL.createObjectURL = blob => {
+    capturedBlob = blob
+    return 'blob:test'
+  }
+  URL.revokeObjectURL = () => {}
+  globalThis.setTimeout = (callback) => {
+    callback()
+    return 0
+  }
+  globalThis.document = {
+    createElement(tag) {
+      capturedAnchor = { tag, href: '', download: '', rel: '', click() {} }
+      return capturedAnchor
+    },
+  }
+  try {
+    exportButton.props.onClick()
+    tree = h.renderCard()
+    assert.ok(capturedBlob)
+    const payload = JSON.parse(await capturedBlob.text())
+    same(payload.format, 'dsh-filterer')
+    same(payload.version, 1)
+    same(payload.sensitiveWords, ['SECRET', 'internal'])
+    same(payload.exampleRule, true)
+    same(payload.rules, [{
+      id: 'emp',
+      enabled: true,
+      pattern: 'EMP-\\d+',
+      name: 'emp',
+      flags: 'g',
+      group: 1,
+      priority: 60,
+      exclude: ['PUBLIC'],
+    }])
+    assert.match(capturedAnchor.download, /^dsh-filterer-.*\.json$/)
+    assert.ok(textOf(tree).includes('Sensitive words and rules exported.'))
+  } finally {
+    URL.createObjectURL = originalCreate
+    URL.revokeObjectURL = originalRevoke
+    globalThis.setTimeout = originalSetTimeout
+    if (originalDocument === undefined) delete globalThis.document
+    else globalThis.document = originalDocument
+  }
+})
+
+test('import replaces sensitive words and rules after confirmation', async () => {
+  const h = mountClient({
+    value: { ...DEFAULT_VALUE, sensitiveWords: [], rules: [], exampleRule: false },
+    revision: 7,
+  })
+  let tree = h.renderCard()
+  const input = find(tree, node => node.props?.['data-dsh-filterer-import-input'] === '1')
+  assert.ok(input)
+  const payload = {
+    format: 'dsh-filterer',
+    version: 1,
+    sensitiveWords: [' Alpha ', 'Beta', 'Alpha', ''],
+    exampleRule: true,
+    rules: [
+      {
+        id: 'new-rule',
+        enabled: true,
+        pattern: 'TOKEN-\\d+',
+        flags: 'g',
+        name: 'token',
+        group: 1,
+        priority: 70,
+        exclude: ['PUBLIC'],
+      },
+      { id: 'example-placeholder', enabled: false, pattern: 'X\\d+', flags: 'g' },
+    ],
+  }
+  input.props.onChange({
+    target: {
+      files: [{ size: 1000, text: async () => JSON.stringify(payload) }],
+      value: '',
+    },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  tree = h.renderCard()
+  const confirm = find(tree, node => node.props?.['data-dsh-filterer-import-confirm'] === '1')
+  assert.ok(confirm)
+  const confirmButton = find(confirm, node => node.type === h.primitives.Button && textOf(node) === 'Replace and import')
+  assert.ok(confirmButton)
+  confirmButton.props.onClick()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(h.mutations.length, 1)
+  same(h.mutations[0], [[
+    { op: 'set', path: ['sensitiveWords'], value: ['Alpha', 'Beta'] },
+    {
+      op: 'set',
+      path: ['rules'],
+      value: [
+        {
+          id: 'new-rule',
+          enabled: true,
+          pattern: 'TOKEN-\\d+',
+          name: 'token',
+          flags: 'g',
+          group: 1,
+          priority: 70,
+          exclude: ['PUBLIC'],
+        },
+        { id: 'example-placeholder-2', enabled: false, pattern: 'X\\d+', flags: 'g' },
+      ],
+    },
+    { op: 'set', path: ['exampleRule'], value: true },
+  ], 7])
+  tree = h.renderCard()
+  const wordsField = find(tree, node => node.props?.['data-dsh-filterer-words'] === '1')
+  const words = collect(wordsField, node => node.type === h.primitives.Input).map(node => node.props.value)
+  same(words, ['Alpha', 'Beta'])
+  assert.ok(textOf(tree).includes('Sensitive words and rules imported.'))
+})
+
+test('import rejects invalid files and export blocks invalid draft rules', async () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      rules: [{ id: 'broken', enabled: true, pattern: '(', flags: 'g' }],
+    },
+  })
+  let tree = h.renderCard()
+  const input = find(tree, node => node.props?.['data-dsh-filterer-import-input'] === '1')
+  assert.ok(input)
+  input.props.onChange({
+    target: {
+      files: [{ size: 10, text: async () => '{not json' }],
+      value: '',
+    },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  tree = h.renderCard()
+  const invalid = find(tree, node => node.props?.['data-dsh-filterer-io-message'] === 'io.invalid')
+  assert.ok(invalid)
+  assert.equal(invalid.props.role, 'alert')
+  assert.ok(textOf(invalid).includes('not a valid sensitive-words-and-rules export'))
+  assert.equal(h.mutations.length, 0)
+  assert.equal(find(tree, node => node.props?.['data-dsh-filterer-import-confirm'] === '1'), undefined)
+
+  const exportButton = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Export')
+  assert.ok(exportButton)
+  const originalDocument = globalThis.document
+  let created = false
+  globalThis.document = { createElement() { created = true; return {} } }
+  try {
+    exportButton.props.onClick()
+    tree = h.renderCard()
+    assert.equal(created, false)
+    const error = find(tree, node => node.props?.['data-dsh-filterer-io-message'] === 'rule.error.pattern')
+    assert.ok(error)
+  } finally {
+    if (originalDocument === undefined) delete globalThis.document
+    else globalThis.document = originalDocument
+  }
+})
+
 test('path rows reject control characters, clear errors on focus and lock while saving', async () => {
   const h = mountClient({ value: { ...DEFAULT_VALUE, statePath: '/state.json' } })
   const flush = async () => {

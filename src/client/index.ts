@@ -114,6 +114,16 @@ const EN: Record<string, string> = {
   'preview.rule': 'rule',
   'preview.copy': 'Copy',
   'preview.copied': 'Copied',
+  'io.export': 'Export',
+  'io.import': 'Import',
+  'io.exported': 'Sensitive words and rules exported.',
+  'io.importConfirm': 'Replace the current sensitive words and rules with the imported file?',
+  'io.confirm': 'Replace and import',
+  'io.cancel': 'Cancel',
+  'io.imported': 'Sensitive words and rules imported.',
+  'io.invalid': 'The selected file is not a valid sensitive-words-and-rules export.',
+  'io.exportError': 'Fix invalid rules before exporting.',
+  'io.importError': 'Import failed. The current settings were not changed.',
   loading: 'Loading configuration…',
   readOnly: 'This profile is read-only.',
   unavailable: 'Configuration form unavailable.',
@@ -211,6 +221,16 @@ const ZH: Record<string, string> = {
   'preview.rule': '命中规则',
   'preview.copy': '复制',
   'preview.copied': '已复制',
+  'io.export': '导出',
+  'io.import': '导入',
+  'io.exported': '已导出敏感词与规则。',
+  'io.importConfirm': '用导入的文件替换当前敏感词与规则吗？',
+  'io.confirm': '替换并导入',
+  'io.cancel': '取消',
+  'io.imported': '已导入敏感词与规则。',
+  'io.invalid': '所选文件不是有效的敏感词与规则导出文件。',
+  'io.exportError': '请先修正无效规则再导出。',
+  'io.importError': '导入失败，当前配置未修改。',
   loading: '正在加载配置…',
   readOnly: '当前 profile 为只读。',
   unavailable: '配置表单不可用。',
@@ -528,6 +548,130 @@ function validateRuleDraft(draft: RuleDraft): { errors: Partial<Record<RuleField
   return { errors, rule }
 }
 
+interface TransferPayload {
+  format: 'dsh-filterer'
+  version: 1
+  exportedAt: string
+  sensitiveWords: string[]
+  exampleRule: boolean
+  rules: Record<string, unknown>[]
+}
+
+interface ImportPayload {
+  sensitiveWords: string[]
+  rules: Record<string, unknown>[]
+  exampleRule?: boolean
+}
+
+type ImportResult = { ok: true; payload: ImportPayload } | { ok: false; error: string }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function buildTransferPayload(
+  drafts: readonly RuleDraft[],
+  words: readonly string[],
+  exampleRule: boolean,
+): { ok: true; payload: TransferPayload } | { ok: false; error: string } {
+  const rules: Record<string, unknown>[] = []
+  for (const draft of drafts) {
+    if (draft.example) continue
+    const result = validateRuleDraft(draft)
+    const firstError = RULE_FIELDS.map(field => result.errors[field]).find(error => error !== undefined)
+    if (firstError !== undefined) return { ok: false, error: firstError }
+    if (result.rule !== undefined) rules.push(result.rule)
+  }
+  const seen = new Set<string>()
+  const sensitiveWords: string[] = []
+  for (const word of normalizeWords(words)) {
+    if (seen.has(word)) continue
+    seen.add(word)
+    sensitiveWords.push(word)
+  }
+  const exampleDraft = drafts.find(draft => draft.example)
+  return {
+    ok: true,
+    payload: {
+      format: 'dsh-filterer',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sensitiveWords,
+      exampleRule: exampleDraft?.enabled ?? exampleRule,
+      rules,
+    },
+  }
+}
+
+function parseTransferPayload(text: string): ImportResult {
+  const invalid: ImportResult = { ok: false, error: 'io.invalid' }
+  if (typeof text !== 'string' || text.length > 2_000_000) return invalid
+  let raw: unknown
+  try {
+    raw = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    return invalid
+  }
+  if (!isRecord(raw)) return invalid
+  if (raw.format !== undefined && raw.format !== 'dsh-filterer') return invalid
+  if (raw.version !== undefined && raw.version !== 1) return invalid
+
+  const sensitiveWords: string[] = []
+  if (raw.sensitiveWords !== undefined) {
+    if (!Array.isArray(raw.sensitiveWords) || raw.sensitiveWords.length > 10_000) return invalid
+    if (raw.sensitiveWords.some(entry => typeof entry !== 'string')) return invalid
+    const seen = new Set<string>()
+    for (const entry of raw.sensitiveWords as string[]) {
+      const word = entry.trim()
+      if (word.length === 0 || seen.has(word)) continue
+      seen.add(word)
+      sensitiveWords.push(word)
+    }
+  }
+
+  let exampleRule: boolean | undefined
+  if (raw.exampleRule !== undefined) {
+    if (typeof raw.exampleRule !== 'boolean') return invalid
+    exampleRule = raw.exampleRule
+  }
+
+  const rules: Record<string, unknown>[] = []
+  if (raw.rules !== undefined) {
+    if (!Array.isArray(raw.rules) || raw.rules.length > 5_000) return invalid
+    const used = new Set<string>([EXAMPLE_RULE.id])
+    for (const [index, entry] of raw.rules.entries()) {
+      if (!isRecord(entry)) return invalid
+      if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') return invalid
+      const draft = ruleToDraft(entry, index, used)
+      const result = validateRuleDraft(draft)
+      const firstError = RULE_FIELDS.map(field => result.errors[field]).find(error => error !== undefined)
+      if (firstError !== undefined) return { ok: false, error: firstError }
+      if (result.rule === undefined) return invalid
+      rules.push(result.rule)
+    }
+  }
+
+  return {
+    ok: true,
+    payload: {
+      sensitiveWords,
+      rules,
+      ...(exampleRule === undefined ? {} : { exampleRule }),
+    },
+  }
+}
+
+function downloadJsonFile(filename: string, text: string): void {
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.rel = 'noopener'
+  anchor.click()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
 function overlaps(start: number, end: number, spans: readonly (readonly [number, number])[]): boolean {
   for (const [otherStart, otherEnd] of spans) {
     if (start < otherEnd && end > otherStart) return true
@@ -835,6 +979,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!dirty) setConfirmReset(false)
       }, [dirty])
+      useEffect(() => {
+        setPreview(null)
+      }, [drafts])
 
       const errorFor = (draft: RuleDraft, field: RuleField): string | undefined => errors[`${draft.id}:${field}`]
       const clearPreview = (): void => setPreview(null)
@@ -1172,12 +1319,16 @@ window.__ModuleLoader__.load({
       const [rulesDirty, setRulesDirty] = useState(false)
       const [ruleErrors, setRuleErrors] = useState<RuleErrors>({})
       const [rulesFeedback, setRulesFeedback] = useState<RuleFeedback>(null)
+      const [importPending, setImportPending] = useState<ImportPayload | null>(null)
+      const [ioBusy, setIoBusy] = useState(false)
+      const [ioMessage, setIoMessage] = useState<{ key: string; role: 'status' | 'alert' } | null>(null)
       const [pending, setPending] = useState<string | null>(null)
       const [autoBusy, setAutoBusy] = useState<string | null>(null)
       const [feedback, setFeedback] = useState<'saved' | 'error' | null>(null)
       const [vaultInvalid, setVaultInvalid] = useState(false)
       const [stateInvalid, setStateInvalid] = useState(false)
       const wordsBaselineRef = useRef(savedWordsKey)
+      const fileInputRef = useRef<HTMLInputElement | null>(null)
       const vaultBaselineRef = useRef(config.vaultPath)
       const stateBaselineRef = useRef(config.statePath)
 
@@ -1424,6 +1575,92 @@ window.__ModuleLoader__.load({
         }
       }, [config.exampleRule, form, pending, ruleDrafts, snapshot?.revision, writable])
 
+      const exportRules = useCallback((): void => {
+        const built = buildTransferPayload(ruleDrafts, wordsRows, config.exampleRule)
+        if (!built.ok) {
+          setIoMessage({ key: built.error, role: 'alert' })
+          return
+        }
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+        try {
+          downloadJsonFile(`dsh-filterer-${stamp}.json`, `${JSON.stringify(built.payload, null, 2)}\n`)
+          setIoMessage({ key: 'io.exported', role: 'status' })
+        } catch {
+          setIoMessage({ key: 'io.exportError', role: 'alert' })
+        }
+      }, [config.exampleRule, ruleDrafts, wordsRows])
+
+      const handleImportFile = useCallback(async (file: File): Promise<void> => {
+        if (!writable || ioBusy) return
+        setIoBusy(true)
+        setIoMessage(null)
+        setImportPending(null)
+        try {
+          if (file.size > 2_000_000) {
+            setIoMessage({ key: 'io.invalid', role: 'alert' })
+            return
+          }
+          const parsed = parseTransferPayload(await file.text())
+          if (!parsed.ok) {
+            setIoMessage({ key: parsed.error, role: 'alert' })
+            return
+          }
+          setImportPending(parsed.payload)
+        } catch {
+          setIoMessage({ key: 'io.importError', role: 'alert' })
+        } finally {
+          setIoBusy(false)
+        }
+      }, [ioBusy, writable])
+
+      const confirmImport = useCallback(async (): Promise<void> => {
+        if (importPending === null || !writable || ioBusy || pending !== null) return
+        const payload = importPending
+        const exampleRule = payload.exampleRule ?? config.exampleRule
+        const ops: { op: 'set'; path: string[]; value: unknown }[] = [
+          { op: 'set', path: ['sensitiveWords'], value: payload.sensitiveWords },
+          { op: 'set', path: ['rules'], value: payload.rules },
+        ]
+        if (payload.exampleRule !== undefined) {
+          ops.push({ op: 'set', path: ['exampleRule'], value: payload.exampleRule })
+        }
+        setIoBusy(true)
+        setIoMessage(null)
+        try {
+          let accepted = false
+          if (typeof form.mutate === 'function') {
+            accepted = await form.mutate(ops, snapshot?.revision)
+          } else if (typeof form.set === 'function') {
+            accepted = true
+            for (const op of ops) {
+              const key = op.path[0]
+              if (key === undefined) continue
+              const ok = await form.set(key, op.value)
+              if (!ok) {
+                accepted = false
+                break
+              }
+            }
+          }
+          if (accepted) {
+            setWordsRows(wordsFromConfig(payload.sensitiveWords))
+            setRuleDrafts(rulesToDrafts(payload.rules, exampleRule))
+            setRulesDirty(false)
+            setRuleErrors({})
+            setRulesFeedback(null)
+            setImportPending(null)
+            setFeedback('saved')
+            setIoMessage({ key: 'io.imported', role: 'status' })
+          } else {
+            setIoMessage({ key: 'io.importError', role: 'alert' })
+          }
+        } catch {
+          setIoMessage({ key: 'io.importError', role: 'alert' })
+        } finally {
+          setIoBusy(false)
+        }
+      }, [config.exampleRule, form, importPending, ioBusy, pending, snapshot?.revision, writable])
+
       if (status === 'unavailable') return null
       if (!ready) {
         return h('div', { className: 'dsh-filterer-config', 'data-dsh-filterer-config': '1' },
@@ -1439,6 +1676,7 @@ window.__ModuleLoader__.load({
       // editable and save shortly after typing stops.
       const controlsDisabled = locked || pending !== null
       const pathDisabled = controlsDisabled || autoBusy !== null
+      const ioDisabled = controlsDisabled || ioBusy || autoBusy !== null
       const toggle = (key: BooleanKey, next: boolean): void => {
         if (controlsDisabled) return
         void saveField(key, next)
@@ -1475,8 +1713,52 @@ window.__ModuleLoader__.load({
         }),
       )
 
+      const ioRow = h('div', { className: 'dsh-filterer-inline', 'data-dsh-filterer-io': '1' },
+        h(Button, {
+          variant: 'outline', size: 'sm', disabled: ioDisabled, onClick: exportRules,
+        }, t('io.export')),
+        h(Button, {
+          variant: 'outline', size: 'sm', disabled: ioDisabled,
+          onClick: () => { fileInputRef.current?.click() },
+        }, t('io.import')),
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          accept: '.json,application/json',
+          hidden: true,
+          'aria-hidden': 'true',
+          'data-dsh-filterer-import-input': '1',
+          onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => {
+            const file = event.target.files?.[0]
+            event.target.value = ''
+            if (file !== undefined && file !== null) void handleImportFile(file)
+          },
+        }),
+      )
+      const ioMessageNode = ioMessage === null
+        ? null
+        : h('p', {
+            className: ioMessage.role === 'alert' ? 'dsh-filterer-error' : 'dsh-filterer-help',
+            role: ioMessage.role,
+            'data-dsh-filterer-io-message': ioMessage.key,
+          }, t(ioMessage.key))
+      const importNode = importPending === null
+        ? null
+        : h('div', { className: 'dsh-filterer-inline', 'data-dsh-filterer-import-confirm': '1' },
+          h('p', { className: 'dsh-filterer-rule-note' }, t('io.importConfirm')),
+          h(Button, {
+            variant: 'primary', size: 'sm', disabled: ioDisabled, onClick: () => { void confirmImport() },
+          }, t('io.confirm')),
+          h(Button, {
+            variant: 'ghost', size: 'sm', disabled: ioDisabled, onClick: () => setImportPending(null),
+          }, t('io.cancel')),
+        )
+
       const rulesGroup = h('div', { key: 'rules', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('rules'), 'data-dsh-filterer-group': 'rules' },
         h('h3', { id: groupTitle('rules'), className: 'dsh-filterer-title' }, t('group.rules')),
+        ioRow,
+        importNode,
+        ioMessageNode,
         h('div', {
           'data-dsh-filterer-words': '1',
           onBlur: (event: ReactTypes.FocusEvent) => {

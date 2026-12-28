@@ -268,6 +268,16 @@
     "preview.rule": "rule",
     "preview.copy": "Copy",
     "preview.copied": "Copied",
+    "io.export": "Export",
+    "io.import": "Import",
+    "io.exported": "Sensitive words and rules exported.",
+    "io.importConfirm": "Replace the current sensitive words and rules with the imported file?",
+    "io.confirm": "Replace and import",
+    "io.cancel": "Cancel",
+    "io.imported": "Sensitive words and rules imported.",
+    "io.invalid": "The selected file is not a valid sensitive-words-and-rules export.",
+    "io.exportError": "Fix invalid rules before exporting.",
+    "io.importError": "Import failed. The current settings were not changed.",
     loading: "Loading configuration…",
     readOnly: "This profile is read-only.",
     unavailable: "Configuration form unavailable.",
@@ -363,6 +373,16 @@
     "preview.rule": "命中规则",
     "preview.copy": "复制",
     "preview.copied": "已复制",
+    "io.export": "导出",
+    "io.import": "导入",
+    "io.exported": "已导出敏感词与规则。",
+    "io.importConfirm": "用导入的文件替换当前敏感词与规则吗？",
+    "io.confirm": "替换并导入",
+    "io.cancel": "取消",
+    "io.imported": "已导入敏感词与规则。",
+    "io.invalid": "所选文件不是有效的敏感词与规则导出文件。",
+    "io.exportError": "请先修正无效规则再导出。",
+    "io.importError": "导入失败，当前配置未修改。",
     loading: "正在加载配置…",
     readOnly: "当前 profile 为只读。",
     unavailable: "配置表单不可用。",
@@ -572,6 +592,101 @@
     if (priority !== 80) rule.priority = priority;
     if (excludes.length > 0) rule.exclude = excludes;
     return { errors, rule };
+  }
+  function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+  function buildTransferPayload(drafts, words, exampleRule) {
+    const rules = [];
+    for (const draft of drafts) {
+      if (draft.example) continue;
+      const result = validateRuleDraft(draft);
+      const firstError = RULE_FIELDS.map((field) => result.errors[field]).find((error) => error !== void 0);
+      if (firstError !== void 0) return { ok: false, error: firstError };
+      if (result.rule !== void 0) rules.push(result.rule);
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const sensitiveWords = [];
+    for (const word of normalizeWords(words)) {
+      if (seen.has(word)) continue;
+      seen.add(word);
+      sensitiveWords.push(word);
+    }
+    const exampleDraft2 = drafts.find((draft) => draft.example);
+    return {
+      ok: true,
+      payload: {
+        format: "dsh-filterer",
+        version: 1,
+        exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        sensitiveWords,
+        exampleRule: exampleDraft2?.enabled ?? exampleRule,
+        rules
+      }
+    };
+  }
+  function parseTransferPayload(text) {
+    const invalid = { ok: false, error: "io.invalid" };
+    if (typeof text !== "string" || text.length > 2e6) return invalid;
+    let raw;
+    try {
+      raw = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch {
+      return invalid;
+    }
+    if (!isRecord(raw)) return invalid;
+    if (raw.format !== void 0 && raw.format !== "dsh-filterer") return invalid;
+    if (raw.version !== void 0 && raw.version !== 1) return invalid;
+    const sensitiveWords = [];
+    if (raw.sensitiveWords !== void 0) {
+      if (!Array.isArray(raw.sensitiveWords) || raw.sensitiveWords.length > 1e4) return invalid;
+      if (raw.sensitiveWords.some((entry) => typeof entry !== "string")) return invalid;
+      const seen = /* @__PURE__ */ new Set();
+      for (const entry of raw.sensitiveWords) {
+        const word = entry.trim();
+        if (word.length === 0 || seen.has(word)) continue;
+        seen.add(word);
+        sensitiveWords.push(word);
+      }
+    }
+    let exampleRule;
+    if (raw.exampleRule !== void 0) {
+      if (typeof raw.exampleRule !== "boolean") return invalid;
+      exampleRule = raw.exampleRule;
+    }
+    const rules = [];
+    if (raw.rules !== void 0) {
+      if (!Array.isArray(raw.rules) || raw.rules.length > 5e3) return invalid;
+      const used = /* @__PURE__ */ new Set([EXAMPLE_RULE.id]);
+      for (const [index, entry] of raw.rules.entries()) {
+        if (!isRecord(entry)) return invalid;
+        if (entry.enabled !== void 0 && typeof entry.enabled !== "boolean") return invalid;
+        const draft = ruleToDraft(entry, index, used);
+        const result = validateRuleDraft(draft);
+        const firstError = RULE_FIELDS.map((field) => result.errors[field]).find((error) => error !== void 0);
+        if (firstError !== void 0) return { ok: false, error: firstError };
+        if (result.rule === void 0) return invalid;
+        rules.push(result.rule);
+      }
+    }
+    return {
+      ok: true,
+      payload: {
+        sensitiveWords,
+        rules,
+        ...exampleRule === void 0 ? {} : { exampleRule }
+      }
+    };
+  }
+  function downloadJsonFile(filename, text) {
+    const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = "noopener";
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
   function overlaps(start, end, spans) {
     for (const [otherStart, otherEnd] of spans) {
@@ -812,6 +927,9 @@
         useEffect(() => {
           if (!dirty) setConfirmReset(false);
         }, [dirty]);
+        useEffect(() => {
+          setPreview(null);
+        }, [drafts]);
         const errorFor = (draft, field) => errors[`${draft.id}:${field}`];
         const clearPreview = () => setPreview(null);
         const editRule = (id, patch) => {
@@ -1186,12 +1304,16 @@
         const [rulesDirty, setRulesDirty] = useState(false);
         const [ruleErrors, setRuleErrors] = useState({});
         const [rulesFeedback, setRulesFeedback] = useState(null);
+        const [importPending, setImportPending] = useState(null);
+        const [ioBusy, setIoBusy] = useState(false);
+        const [ioMessage, setIoMessage] = useState(null);
         const [pending, setPending] = useState(null);
         const [autoBusy, setAutoBusy] = useState(null);
         const [feedback, setFeedback] = useState(null);
         const [vaultInvalid, setVaultInvalid] = useState(false);
         const [stateInvalid, setStateInvalid] = useState(false);
         const wordsBaselineRef = useRef(savedWordsKey);
+        const fileInputRef = useRef(null);
         const vaultBaselineRef = useRef(config.vaultPath);
         const stateBaselineRef = useRef(config.statePath);
         useEffect(() => {
@@ -1420,6 +1542,90 @@
             setPending(null);
           }
         }, [config.exampleRule, form, pending, ruleDrafts, snapshot?.revision, writable]);
+        const exportRules = useCallback(() => {
+          const built = buildTransferPayload(ruleDrafts, wordsRows, config.exampleRule);
+          if (!built.ok) {
+            setIoMessage({ key: built.error, role: "alert" });
+            return;
+          }
+          const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-").slice(0, 19);
+          try {
+            downloadJsonFile(`dsh-filterer-${stamp}.json`, `${JSON.stringify(built.payload, null, 2)}
+`);
+            setIoMessage({ key: "io.exported", role: "status" });
+          } catch {
+            setIoMessage({ key: "io.exportError", role: "alert" });
+          }
+        }, [config.exampleRule, ruleDrafts, wordsRows]);
+        const handleImportFile = useCallback(async (file) => {
+          if (!writable || ioBusy) return;
+          setIoBusy(true);
+          setIoMessage(null);
+          setImportPending(null);
+          try {
+            if (file.size > 2e6) {
+              setIoMessage({ key: "io.invalid", role: "alert" });
+              return;
+            }
+            const parsed = parseTransferPayload(await file.text());
+            if (!parsed.ok) {
+              setIoMessage({ key: parsed.error, role: "alert" });
+              return;
+            }
+            setImportPending(parsed.payload);
+          } catch {
+            setIoMessage({ key: "io.importError", role: "alert" });
+          } finally {
+            setIoBusy(false);
+          }
+        }, [ioBusy, writable]);
+        const confirmImport = useCallback(async () => {
+          if (importPending === null || !writable || ioBusy || pending !== null) return;
+          const payload = importPending;
+          const exampleRule = payload.exampleRule ?? config.exampleRule;
+          const ops = [
+            { op: "set", path: ["sensitiveWords"], value: payload.sensitiveWords },
+            { op: "set", path: ["rules"], value: payload.rules }
+          ];
+          if (payload.exampleRule !== void 0) {
+            ops.push({ op: "set", path: ["exampleRule"], value: payload.exampleRule });
+          }
+          setIoBusy(true);
+          setIoMessage(null);
+          try {
+            let accepted = false;
+            if (typeof form.mutate === "function") {
+              accepted = await form.mutate(ops, snapshot?.revision);
+            } else if (typeof form.set === "function") {
+              accepted = true;
+              for (const op of ops) {
+                const key = op.path[0];
+                if (key === void 0) continue;
+                const ok = await form.set(key, op.value);
+                if (!ok) {
+                  accepted = false;
+                  break;
+                }
+              }
+            }
+            if (accepted) {
+              setWordsRows(wordsFromConfig(payload.sensitiveWords));
+              setRuleDrafts(rulesToDrafts(payload.rules, exampleRule));
+              setRulesDirty(false);
+              setRuleErrors({});
+              setRulesFeedback(null);
+              setImportPending(null);
+              setFeedback("saved");
+              setIoMessage({ key: "io.imported", role: "status" });
+            } else {
+              setIoMessage({ key: "io.importError", role: "alert" });
+            }
+          } catch {
+            setIoMessage({ key: "io.importError", role: "alert" });
+          } finally {
+            setIoBusy(false);
+          }
+        }, [config.exampleRule, form, importPending, ioBusy, pending, snapshot?.revision, writable]);
         if (status === "unavailable") return null;
         if (!ready) {
           return h(
@@ -1433,6 +1639,7 @@
         const busy = pending !== null || autoBusy !== null;
         const controlsDisabled = locked || pending !== null;
         const pathDisabled = controlsDisabled || autoBusy !== null;
+        const ioDisabled = controlsDisabled || ioBusy || autoBusy !== null;
         const toggle = (key, next) => {
           if (controlsDisabled) return;
           void saveField(key, next);
@@ -1483,10 +1690,68 @@
             onChange: (next) => toggle("caseSensitive", next)
           })
         );
+        const ioRow = h(
+          "div",
+          { className: "dsh-filterer-inline", "data-dsh-filterer-io": "1" },
+          h(Button, {
+            variant: "outline",
+            size: "sm",
+            disabled: ioDisabled,
+            onClick: exportRules
+          }, t("io.export")),
+          h(Button, {
+            variant: "outline",
+            size: "sm",
+            disabled: ioDisabled,
+            onClick: () => {
+              fileInputRef.current?.click();
+            }
+          }, t("io.import")),
+          h("input", {
+            ref: fileInputRef,
+            type: "file",
+            accept: ".json,application/json",
+            hidden: true,
+            "aria-hidden": "true",
+            "data-dsh-filterer-import-input": "1",
+            onChange: (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file !== void 0 && file !== null) void handleImportFile(file);
+            }
+          })
+        );
+        const ioMessageNode = ioMessage === null ? null : h("p", {
+          className: ioMessage.role === "alert" ? "dsh-filterer-error" : "dsh-filterer-help",
+          role: ioMessage.role,
+          "data-dsh-filterer-io-message": ioMessage.key
+        }, t(ioMessage.key));
+        const importNode = importPending === null ? null : h(
+          "div",
+          { className: "dsh-filterer-inline", "data-dsh-filterer-import-confirm": "1" },
+          h("p", { className: "dsh-filterer-rule-note" }, t("io.importConfirm")),
+          h(Button, {
+            variant: "primary",
+            size: "sm",
+            disabled: ioDisabled,
+            onClick: () => {
+              void confirmImport();
+            }
+          }, t("io.confirm")),
+          h(Button, {
+            variant: "ghost",
+            size: "sm",
+            disabled: ioDisabled,
+            onClick: () => setImportPending(null)
+          }, t("io.cancel"))
+        );
         const rulesGroup = h(
           "div",
           { key: "rules", className: "dsh-filterer-group", role: "group", "aria-labelledby": groupTitle("rules"), "data-dsh-filterer-group": "rules" },
           h("h3", { id: groupTitle("rules"), className: "dsh-filterer-title" }, t("group.rules")),
+          ioRow,
+          importNode,
+          ioMessageNode,
           h("div", {
             "data-dsh-filterer-words": "1",
             onBlur: (event) => {
