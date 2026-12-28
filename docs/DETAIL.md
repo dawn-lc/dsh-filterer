@@ -1,0 +1,126 @@
+# dsh-filterer 详细说明
+
+这个插件把敏感数据过滤放在“模型传输层透明代理”上：本地会话和工具始终看到原文，发往模型服务商的请求中命中的内容只包含随机组合的纯 PUA（Unicode 私用区）字符 ID，模型流式返回的 ID 在进入本地会话或工具前还原。
+
+## 1. 拦截点
+
+DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `apply()` 时包装该服务的适配器注册表：
+
+- 已注册的每个 `LlmAdapter` 被替换为代理对象；之后通过 `registerAdapter()` 注册的适配器也自动代理。
+- 代理的 `stream(options)` 与 `prepareCall(...).stream(options)` 在调用真实适配器之前执行 `redactRequest(options)`，并对返回的 `AsyncIterable<StreamChunk>` 套上 `restoreStream(...)`。
+- `llm/stream` waterfall 本身、重试/回放逻辑与本地会话日志仍看到原始 `options` 与恢复后的 chunk；只有真正发往服务商的 LLM 边界看到 ID。
+- 插件卸载时恢复所有适配器与 `registerAdapter`。
+
+因为拦截发生在 LLM 边界，读取文件、`grep`、终端/命令、系统提示、工具描述、工具调用历史、错误消息、用户消息等所有最终进入请求的文本都会被统一处理，不再需要逐个工具适配。
+
+## 2. 出站替换
+
+`redactRequest(options)` 返回新的请求对象，不修改（可能是深度冻结的）原对象。所有非结构化的内容字符串都送入同一套用户规则（`sensitiveWords` + `rules`），命中的片段替换为随机 PUA ID。
+
+### 2.1 内容字段与结构字段
+
+会被规则处理的内容字段：
+
+- `system` 字符串；
+- `messages[].content`：
+  - 字符串形式的 `content`；
+  - 任意带字符串 `text` 的内容块（`text`、`reasoning` 以及插件自定义的文本块）；
+  - `tool-call` 块的 `arguments`（JSON 字符串）：先解析，递归替换其中所有字符串值，再 `JSON.stringify`；解析失败则按普通文本替换（ID 只含安全字符，不会破坏 JSON）；
+  - `image` / `file` 块的 `attachment.name`；
+- `tools[]` 与 `toolHistory`：工具的 `description` / `title`，JSON Schema 中的 `description` / `title` 以及 `default` / `examples` 的字符串值。
+
+保持不变的请求结构/协议字段：
+
+- `provider`、`model`、`reasoningEffort`、`temperature`、`maxTokens`、`stop`、`signal`、`sessionId`、`purpose` 等控制与路由字段；
+- 消息的 `role`、`type`、`id`、`name`（工具名）、`toolCallId`、`source`、`replayState`；
+- 工具名、参数名、JSON Schema 的 `type`、`required`、`enum`、`const`、`properties` 键名等结构信息；
+- 工具调用参数 JSON 的对象键。
+
+路径、文件名、文件夹名、邮箱、密钥等如果希望被替换，请通过 `sensitiveWords` 或 `rules` 显式匹配；规则命中即替换，不命中则保持原样。
+
+### 2.2 用户规则与唯一示例规则
+
+插件**不内置任何真实敏感值检测规则**：没有私钥、JWT、API key、邮箱、手机号、身份证等检测。`sensitiveWords` 与 `rules` 由用户自行编写；规则按 `priority` 竞争重叠区间，支持捕获组和显式 `exclude`。每条规则可带唯一 `id` 与 `enabled` 开关；`enabled: false` 的规则保留在配置中但不参与编译和匹配，缺省视为启用（兼容旧配置）。
+
+只附带一条示例规则 `example-placeholder`（默认关闭）：
+
+```js
+{
+  name: 'example-placeholder',
+  pattern: String.raw`\bEXAMPLE_SECRET_[A-Za-z0-9]+\b`,
+  flags: 'g',
+  priority: 10,
+}
+```
+
+它只匹配明显的演示占位符 `EXAMPLE_SECRET_<字母数字>`（如 `EXAMPLE_SECRET_sadsa`、`EXAMPLE_SECRET_1321321`），不会匹配真实密钥或普通文本。设置 `exampleRule: true` 可启用它；更推荐把它当作模板，在 `rules` 中编写自己的规则。
+
+一次请求内的 vault 写入被合并，批处理结束后只原子落盘一次。
+
+## 3. 入站恢复
+
+`restoreStream(source, engine)` 处理服务商流式 chunk：
+
+- `text-delta` / `reasoning-delta`：按块索引维护尾部缓冲；ID 前缀或未完成十六进制被跨 chunk 拆分时先保留，补全后替换为原文，其余文本立即流出。
+- `tool-call-delta`：同样跨分片识别 ID；由于参数是 JSON 片段，还原出的原文按 JSON 字符串规则转义（`restoreJsonText`），Windows 反斜杠、引号、换行均不会破坏 JSON。
+- `block-end`：先冲刷该块挂起缓冲，再还原 `block.text` / `block.arguments` / 附件名，保证 `BlockAssembler` 的权威块与增量一致。
+- `finish` 或流结束：冲刷所有尚未闭合的块；无 `block-end` 的 delta-only 适配器也能得到恢复后的参数。
+- 只替换 vault 中已知的 ID；模型编造或未注册的形如 ID 的字符串保持原样。
+
+## 4. 占位符与持久化
+
+- ID 格式：没有类别、序号或前缀，命中内容替换为随机组合的 PUA 字符 ID。默认字母表为 `U+E000–U+E03F` 的 64 个 BMP 私用区字符（DeepSeek V4.1 / V3 中每个字符均为 2 tokens）。同一原文在同一会话表中始终复用同一 ID；已包含 PUA 序列的文本再次脱敏保持幂等。
+- 每会话一张表：`TableStore` 以 `sessionId`（无 `sessionId` 时用 `__default__`）维护独立的 `ID → 原文` 表。还原时先查当前会话表，再按顺序查其他表，因此 fork 或跨会话粘贴的旧 ID 仍可还原。表持久化在 `vault.json` 的 `tables` 下。
+- 建表长度：`chooseIdLength(itemCount, hasRules)` 选择最小的 `k`，使 `64^k ≥ max(64, 4 × itemCount)`；只要启用了规则（含示例规则）就把目标容量提高到至少 `64^2 = 4096`，因为正则可能匹配出很多不同值。无规则且字面词 ≤16 个时 `k=1`（ID 2 tokens）；17–1024 个条目或启用规则时 `k=2`（4 tokens）；更多时 `k=3`（6 tokens）。
+- 表增长：当前代容量用尽后，保留的 PUA 转义字符 `U+E06C` 开启下一代；第 `g` 代 ID 为 `g` 个转义字符加 `k+g` 个随机字母表字符，总长 `k+2g`。整个 ID 集合前缀无关，因此连续 ID 与流式分片都能无歧义解析，旧 ID 不重新编号。
+- 分词成本（V4.1 与 V3 一致）：1 个低成本 PUA 字符 2 tokens，2 个字符 4 tokens，3 个字符 6 tokens；`§term1` 为 3 tokens，旧原型 `DSHFILTER_<24 hex>` 为 13–17 tokens。BMP 私用区共 6400 个字符，其中只有 212 个是 2 tokens，其余 6188 个是 3 tokens；因此默认只使用 `U+E000–U+E03F` 这 64 个低成本字符。私用区字符没有标准字形，部分字体会显示为方框或空白。
+- 插件只支持这一种随机 PUA ID 格式；`DSHFILTER_` / `DSH_SECRET_`、旧的 `§<类别><序号>`、`U+E000term1` 等带类别/序号的格式都不再被识别、保护或加载，vault 中出现这类条目会被视为无效条目并拒绝加载。
+- **不会发生“ID 套 ID”**：脱敏前会保护所有 BMP PUA 字符序列（`U+E000–U+F8FF`），即使某个 ID 不在当前表中。因此 `password = "..."`、`token@example.com`、`token.txt` 等不会再被用户规则二次替换；未知的 PUA 字符串也不会进入表。
+- 多行敏感值按行拆分 ID，保留换行符与空行，行数不变。
+- `vault.json` 保存每会话的 `idLength`、`generation` 与 `entries`（明文 ID → 原文），原子写入并尽力设置仅当前用户可访问权限；损坏、旧格式或非法 ID 会拒绝加载，不静默覆盖。vault 位于工作区之外（profile 数据目录）。
+- 一次模型请求的脱敏使用批处理，只在结束时写盘一次；`persist: false` 时表仅在内存中，进程重启后旧 ID 无法还原。
+
+## 5. 每个会话 / 工作区开关
+
+`ToggleStore` 维护 `sessions`、`workspaces`、`sessionWorkspaces` 三张表并持久化到 `state.json`。
+
+- 插件安装/加载后**全局默认关闭**（`enabled: false`），避免影响同一 profile 下的其他智能体。
+- 请求携带 `options.sessionId` 时，先查会话覆盖；否则解析会话当前工作目录（通过 `agents.get(sessionId)` 与 `workingDirectory.get(session)`）并查工作区覆盖；都没有时用配置 `enabled`。请求没有 `sessionId` 时尝试用 `agents.currentInitiator()` 作为会话。
+- 覆盖只在**下一次模型请求**时生效；关闭时请求与响应完全不改动。
+- `/filter` 命令（commands）：
+  - `status`（默认）：显示当前生效状态、全局默认、会话覆盖、工作区覆盖；
+  - `on` / `off`：设置当前会话覆盖；
+  - `session on|off|reset`：同上并支持清除；
+  - `workspace on|off|reset`：设置/清除当前工作区覆盖；
+  - `reset`：清除当前会话与当前工作区覆盖。
+- 会话覆盖按 SessionId 跟随会话；工作区覆盖按规范化后的工作目录 path 匹配该工作区的其他会话。
+
+## 6. 配置界面
+
+- Host 端导出原生 `Config` schema（`src/lib/config-schema.ts`），从运行中的 DSH 安装解析 `@deepseek-ai/schemastery`；无法解析时退回最小 Standard Schema。`enabled`、`exampleRule`、`caseSensitive`、`sensitiveWords`、`rules` 声明为 `.volatile()`；其中 `caseSensitive` 默认为 `true`，字面敏感词默认区分大小写。
+- Web 客户端（`src/client/index.ts`，esbuild 输出为 `dist/client.js`）通过 `ctx.inject(['configForms'])` 取得当前插件行的表单，使用 `configForms.whileServed(['dsh-filterer'], ...)` 在 Host 提供该 namespace 时注册：
+  - `plugins.bundle.config`（key `dsh-filterer`）：插件页的配置卡片；
+  - `settings.section`（id `dsh-filterer`）：设置页的“敏感内容过滤”入口。
+- 两个入口复用同一个 `ConfigCard` 组件。控件、图标、交互状态与反馈的视觉来自 `@deepseek-ai/dsh-client-ui-primitives/client`（`Switch`、`Button`、`Input`、`InlineEditor`、`CodeBlock`、`Tag` 与图标），通过页面 loader 的 `require` 解析，不打包副本；`SettingsForm`、`SettingsFormModel`、`SettingsValueField` 已从源码与 bundle 中完全移除。primitives 不提供页面/行的组合排版，因此组件内用 `h('style', { key: 'style' }, CSS)` 注入一份作用域化布局 CSS（每个选择器都在 `.dsh-filterer-*` 下，`SettingsPanel` 注入一次、`ConfigCard` 以 `withStyle: false` 复用）：页面容器（`.dsh-filterer-settings` / `.dsh-filterer-config`）宽 100%、最大 960px、内边距 4px 0；`h2` 标题与分组 `h3` 为 16px/600/24px、字距 .01em；说明文字 13px/20px 次级色；分组内 gap 10px，组间 18px 上边距/内边距加 `border-l2` 分隔线；两栏行（`.dsh-filterer-row`）左标签/帮助 + 右控件，gap 24px（≤520px 为 14px）、行内边距 10px 0，标签 14px/400/22px 主色、帮助 12px/18px 三级色；路径行（`.dsh-filterer-path-field`）左标签 + 帮助、右原生 `Input`（`.dsh-filterer-path-input`，宽 320px、最大 55%），错误态红边与 12px/18px 错误文字；字段块/规则列表/预览容器沿用既有排布；规则行内保留改造前的密度（「启用 + 标志输入/含义」同行、「捕获组 + 优先级」同行、排除项输入与添加按钮同行），不定义 `.dsh-filterer-switch`/`-button`/`-input`/`-textarea` 等旧自绘控件选择器，不写 `:hover`/`:focus`/`:disabled`/`::after` 状态或伪元素，颜色/字体一律引用 `--dsw-*`/`--ds-*` 变量，无硬编码颜色或 inline style 对象。
+- 卡片通过 `ConfigForm.getSnapshot()/subscribe()` 读取当前值。常规/存储/引导说明等布尔开关使用 DSH `Switch`，切换后立即通过 `set(field, next)` 写入 Host 的配置编辑器；保存失败或表单只读时显示错误，不伪造成功。
+- 敏感词、映射文件路径、状态文件路径不再经过 `SettingsFormModel` 暂存，也没有手动保存按钮：开关通过 `form.set` 即时写入；敏感词是「每项一个输入框 + 添加/删除」的列表（逐项 trim、忽略空项），停止输入约 700ms 或输入框失焦/按 Enter 时通过 `form.set('sensitiveWords', words)` 写入；被用户层覆盖时显示「已覆盖」标记与「恢复默认」，重置通过 `mutate` 的 `unset` 完成。两个路径字段是紧凑的两栏原生 `Input` 行（左标签 + 帮助，右输入框宽 320px、最大 55%，与开关行共用 24px/14px gap 与 10px 行内边距）：失焦或按 Enter 时写入（首尾 trim；路径留空优先 `form.unset`，否则用 `mutate` 的 `unset` 恢复默认，非空用 `form.set`）；Esc 还原为当前配置快照值并清除错误；路径含控制字符的草稿被拒绝并显示行内错误、`aria-invalid` 与红色边框，聚焦时清除；保存进行中路径输入框禁用。草稿只在接受的快照值与本地输入不冲突时同步；敏感词自动保存期间不禁用输入框。
+- 规则编辑器使用本地草稿 state，标题栏显示规则数量与「新增规则 / 保存规则 / 撤销修改」，每条规则上方显示 `规则 ID`，行内是「启用」`Switch`、标志 `Input` 与标志含义说明，下方是带标签的字段（匹配、排除、捕获组、优先级、名称）；「排除」是「每项一个正则输入框 + 添加/删除」的列表，空项在保存时忽略。每条规则提供上移/下移/删除 `Button`。唯一的示例规则以只读「示例」行显示在列表顶部，其启用开关对应 `exampleRule`；保存规则时通过 `mutate(ops, revision)` 一起写入 `exampleRule` 与 `rules`（`mutate` 不可用时退回逐个 `set`）。保存前逐字段校验正则/flags、非负整数捕获组、有限优先级与排除正则；配置层再校验规则 ID 唯一与 `enabled` 为布尔值。独立的「预览」卡片模拟实际发往模型的版本：把当前编辑器里的字面敏感词、启用的草稿规则与示例规则按与主机引擎相同的优先级/区间规则选中，替换为临时随机 PUA ID。模拟表使用由条目数决定的 `idLength`、固定种子的临时 PRNG 和与主机相同的 `PuaTokenTable`；同一原文在本次预览中复用同一 ID，多行命中按行拆分，样例中已有的 PUA 序列被保护。预览无法访问当前会话的真实表，界面明确标注 ID 为临时模拟、实际请求使用当前会话表。预览不保存也不写入 vault；样例文本使用 `InlineEditor`（`Enter` 运行预览、`Shift+Enter` 换行、`Esc` 不执行操作，只读/保存中时显示为只读 `CodeBlock`），结果用 `CodeBlock` 展示（带复制按钮），命中列表显示规则名、模拟 ID 与原文。
+- 开关与规则保存后由 `refreshConfig()` 重新读取 volatile 引用并重建规则引擎，下一条模型请求立即生效；存储、命令、引导说明等普通字段修改后由 DSH 重启插件。
+- 配置 UI 只编辑插件行配置；会话/工作区开关仍通过 `/filter` 命令与 `state.json` 管理。
+
+## 7. 安全边界与限制
+
+- **服务商可见内容**：代理生效时，请求中命中用户规则的内容只以随机 PUA ID 出现；图片像素内容不替换，但附件文件名会作为内容被规则处理。
+- **本地明文**：透明代理意味着本地会话日志、工具参数/结果、工作区文件与 vault 都保留原文；本插件保护的是发往模型服务商的边界，不是本地磁盘加密。vault 需像密钥一样保护。
+- **不覆盖的调用**：绕过 `llm` `LlmRuntime` 的直连 HTTP 请求、嵌入在图片中的文字、模型事先知道而未从请求读取的信息。
+- **规则责任**：插件不做任何自动检测；哪些内容需要保护完全取决于用户的 `sensitiveWords` / `rules`。规则写错或漏写，内容就会原样发往模型。
+- **性能**：每次请求遍历所有内容字符串并按用户规则匹配；工具调用参数按块缓冲至闭合，增量 UI 可能比原来稍晚显示完整参数。
+- **模型行为**：模型必须原样复用 PUA ID；系统提示中的引导段落说明了这一点。若模型改写/截断 ID（PUA 字符较生僻，部分模型可能输出不稳定），还原不会发生，工具可能找不到路径或写回错误值。
+- **失败策略**：代理层异常会让该次模型调用失败，而不是放行未脱敏请求。
+
+## 8. 源码与构建
+
+- 源码位于 `src/index.ts`、`src/lib/*.ts` 与 `src/client/index.ts`，使用 TypeScript strict 模式。
+- `scripts/build.mjs` 调用 esbuild：Host 源码编译为 `dist/**/*.js`（ESM + sourcemap），客户端源码打包为 `dist/client.js`（IIFE，React 与 `@deepseek-ai/dsh-client-ui-primitives/client` 由页面通过 loader 的 `require` 提供，均为 external、不打包副本；构建后会把 esbuild 重命名的 `require2` 参数恢复为 `require`，并把 primitives 的 require 统一为单引号）。`package.json` 的 `exports["."]` 指向 `dist/index.js`，`exports["./client"]` 指向 `dist/client.js`。
+- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 50 项回归测试）。
+- 运行时没有第三方依赖；`typescript`、`esbuild`、`@types/node`、`@types/react` 仅作为 devDependencies。修改 `src/` 后需重新构建，`npm pack` 的 `prepack` 也会自动构建。

@@ -1,0 +1,1642 @@
+/**
+ * dsh-filterer — Client half.
+ *
+ * Registers a configuration card on the Plugins page (plugins.bundle.config)
+ * and a matching Settings section (settings.section). Both surfaces read and
+ * write the Host row's native Config through DSH's configForms service.
+ *
+ * The rule editor follows dsh-fingerprint-lab's rule configuration UI: a rule
+ * list with an id line above every row, a per-rule enable switch, a flags line
+ * with a plain-language reading of the modifiers, labelled fields, move/remove
+ * buttons on the right, add/save/discard controls in the section header and a
+ * separate preview card below it.
+ */
+import type * as ReactTypes from 'react'
+
+import { chooseIdLength, PuaTokenTable, puaSpans } from '../lib/pua.js'
+
+declare global {
+  interface Window {
+    __ModuleLoader__: {
+      load(definition: { id: string; factory: (require: (name: string) => unknown) => unknown }): void
+    }
+  }
+}
+
+const PACKAGE_NAME = 'dsh-filterer'
+const CONFIG_NAMESPACE = 'dsh-filterer'
+const LOCALE_NAMESPACE = 'dshFilterer'
+
+type Translate = (key: string, params?: Record<string, unknown>) => string
+
+const EN: Record<string, string> = {
+  section: 'Sensitive filter',
+  title: 'Sensitive filter',
+  intro:
+    'Rules are applied to every non-structural field of a model request; only text matched by a rule is replaced.',
+  'group.general': 'General',
+  'group.rules': 'Sensitive words and rules',
+  'group.storage': 'Storage and integration',
+  'field.enabled.label': 'Global default switch',
+  'field.enabled.help': 'Off by default. Use /filter in a conversation to opt in for that session or workspace.',
+  'field.caseSensitive.label': 'Case-sensitive literal words',
+  'field.caseSensitive.help': 'On by default. When off, literal sensitive words match regardless of letter case.',
+  'field.sensitiveWords.label': 'Sensitive words',
+  'field.sensitiveWords.help': 'One word per field. They are replaced wherever they occur in a request content field; changes save automatically.',
+  'field.sensitiveWords.add': 'Add word',
+  'field.sensitiveWords.remove': 'Remove word',
+  'field.persist.label': 'Persist mappings and switches',
+  'field.persist.help': 'Keep the vault and session/workspace overrides across restarts. Changing this restarts the plugin.',
+  'field.registerCommand.label': 'Register /filter command',
+  'field.registerCommand.help': 'Changing this restarts the plugin.',
+  'field.addGuidance.label': 'Add opaque-ID guidance to the system prompt',
+  'field.addGuidance.help': 'Tells the model to reuse opaque PUA-only identifiers verbatim. Changing this restarts the plugin.',
+  'field.vaultPath.label': 'Vault file path',
+  'field.vaultPath.help': 'Leave empty to use the profile data directory. Changes save automatically and restart the plugin.',
+  'field.vaultPath.placeholder': 'Profile data directory',
+  'field.statePath.label': 'Session/workspace state file path',
+  'field.statePath.help': 'Leave empty to use the profile data directory. Changes save automatically and restart the plugin.',
+  'field.statePath.placeholder': 'Profile data directory',
+  'rules.title': 'Rules',
+  'rules.add': 'Add rule',
+  'rules.save': 'Save rules',
+  'rules.saving': 'Saving...',
+  'rules.saved': 'Saved.',
+  'rules.saveFailed': 'Save failed. Check the rule fields and try again.',
+  'rules.reset': 'Discard changes',
+  'rules.resetConfirm': 'Click again to discard',
+  'rules.unsaved': 'Unsaved changes.',
+  'rules.unchanged': 'Rules match the saved configuration.',
+  'rules.idHint': 'The line above each row is its rule id; a preview names the rule it hit.',
+  'rules.flagsHint': 'Matching is a JavaScript regular expression; Flags are its modifiers — g replaces every match, i ignores case, m is multiline, s lets . match newlines.',
+  'rules.empty': 'No rules yet.',
+  'rules.id': 'Rule id',
+  'rules.enabled': 'Enabled',
+  'rules.name': 'Name (optional)',
+  'rules.namePlaceholder': 'Uses the rule id when empty',
+  'rules.pattern': 'Match',
+  'rules.patternPlaceholder': 'e.g. EMP-\\d{6}',
+  'rules.flags': 'Flags',
+  'rules.group': 'Capture group',
+  'rules.priority': 'Priority',
+  'rules.exclude': 'Exclude',
+  'rules.excludePlaceholder': 'e.g. PUBLIC',
+  'rules.excludeAdd': 'Add exclude',
+  'rules.excludeRemove': 'Remove exclude',
+  'rules.example': 'Example',
+  'rules.exampleNote': 'Built-in example rule. It only matches the synthetic EXAMPLE_SECRET_<alphanumerics> placeholder; its fields are read-only.',
+  'rules.moveUp': 'Move rule up',
+  'rules.moveDown': 'Move rule down',
+  'rules.remove': 'Remove rule',
+  'rules.flagsDefault': 'no flags',
+  'flag.g': 'every match',
+  'flag.i': 'ignore case',
+  'flag.m': 'multiline',
+  'flag.s': 'dot matches newline',
+  'flag.u': 'unicode',
+  'flag.v': 'unicode sets',
+  'flag.y': 'sticky',
+  'flag.d': 'indices',
+  'rule.error.id': 'Rule id must be non-empty and unique.',
+  'rule.error.pattern': 'Match must be a valid non-empty JavaScript regular expression.',
+  'rule.error.flags': 'Flags are invalid for this pattern.',
+  'rule.error.group': 'Capture group must be a non-negative integer.',
+  'rule.error.priority': 'Priority must be a finite number.',
+  'rule.error.exclude': 'Each exclude line must be a valid regular expression.',
+  'preview.title': 'Preview',
+  'preview.run': 'Run',
+  'preview.lead': 'Previews the text that would be sent to the model: sensitive words and matching rules become random PUA-only IDs. The IDs shown are a temporary simulation; real requests use the current session\'s table. Nothing is sent and nothing is saved.',
+  'preview.sample': 'Sample text',
+  'preview.output': 'Version sent to the model',
+  'preview.sequenceNote': 'The IDs above are temporary random PUA strings; real requests use the current session table. Private-use characters may render as boxes or blanks in some fonts.',
+  'preview.noHits': 'No rule matched this sample, so it stays as it is.',
+  'preview.hits': 'hits',
+  'preview.rule': 'rule',
+  'preview.copy': 'Copy',
+  'preview.copied': 'Copied',
+  loading: 'Loading configuration…',
+  readOnly: 'This profile is read-only.',
+  unavailable: 'Configuration form unavailable.',
+  saving: 'Saving…',
+  saved: 'Saved.',
+  saveFailed: 'Save failed. Check the values and try again.',
+  note: 'Switches, sensitive words and paths save automatically. Rules use their own Save rules button. Storage, command and guidance settings restart the plugin.',
+  'settings.overridden': 'Overridden',
+  'settings.reset': 'Reset to default',
+  'settings.invalid': 'Enter a valid value',
+}
+
+const ZH: Record<string, string> = {
+  section: '敏感内容过滤',
+  title: '敏感内容过滤',
+  intro:
+    '规则会应用到模型请求中所有非结构化字段；只有规则命中的内容才会被替换。',
+  'group.general': '常规',
+  'group.rules': '敏感词与规则',
+  'group.storage': '存储与集成',
+  'field.enabled.label': '全局默认开关',
+  'field.enabled.help': '默认关闭；在会话中使用 /filter 可为当前会话或工作区开启。',
+  'field.caseSensitive.label': '字面词区分大小写',
+  'field.caseSensitive.help': '默认开启。关闭时，字面敏感词不区分大小写。',
+  'field.sensitiveWords.label': '敏感词',
+  'field.sensitiveWords.help': '每项一个词；会在所有请求内容字段中替换；修改会自动保存。',
+  'field.sensitiveWords.add': '添加敏感词',
+  'field.sensitiveWords.remove': '删除敏感词',
+  'field.persist.label': '持久化映射与开关',
+  'field.persist.help': '跨重启保留映射表和会话/工作区覆盖。修改后会重启插件。',
+  'field.registerCommand.label': '注册 /filter 命令',
+  'field.registerCommand.help': '修改后会重启插件。',
+  'field.addGuidance.label': '向系统提示添加 ID 使用说明',
+  'field.addGuidance.help': '告诉模型原样复用不透明的纯 PUA 字符 ID。修改后会重启插件。',
+  'field.vaultPath.label': '映射文件路径',
+  'field.vaultPath.help': '留空使用 profile 数据目录。修改会自动保存并重启插件。',
+  'field.vaultPath.placeholder': 'profile 数据目录',
+  'field.statePath.label': '会话/工作区开关状态文件路径',
+  'field.statePath.help': '留空使用 profile 数据目录。修改会自动保存并重启插件。',
+  'field.statePath.placeholder': 'profile 数据目录',
+  'rules.title': '规则',
+  'rules.add': '新增规则',
+  'rules.save': '保存规则',
+  'rules.saving': '保存中...',
+  'rules.saved': '已保存。',
+  'rules.saveFailed': '保存失败，请检查规则字段后重试。',
+  'rules.reset': '撤销修改',
+  'rules.resetConfirm': '再点一次确认撤销',
+  'rules.unsaved': '有未保存的改动。',
+  'rules.unchanged': '规则与已保存配置一致。',
+  'rules.idHint': '每行上方是该规则的 ID；预览里「命中规则」用的就是它。',
+  'rules.flagsHint': '「匹配」是 JavaScript 正则表达式，「标志」是它的修饰符：g 全部匹配、i 忽略大小写、m 多行、s 让点号匹配换行。',
+  'rules.empty': '还没有规则。',
+  'rules.id': '规则 ID',
+  'rules.enabled': '启用',
+  'rules.name': '名称（可选）',
+  'rules.namePlaceholder': '留空时使用规则 ID',
+  'rules.pattern': '匹配',
+  'rules.patternPlaceholder': '例如 EMP-\\d{6}',
+  'rules.flags': '标志',
+  'rules.group': '捕获组',
+  'rules.priority': '优先级',
+  'rules.exclude': '排除',
+  'rules.excludePlaceholder': '例如 PUBLIC',
+  'rules.excludeAdd': '添加排除项',
+  'rules.excludeRemove': '删除排除项',
+  'rules.example': '示例',
+  'rules.exampleNote': '内置示例规则，仅匹配 EXAMPLE_SECRET_<字母数字> 形式的演示占位符；字段只读。',
+  'rules.moveUp': '上移规则',
+  'rules.moveDown': '下移规则',
+  'rules.remove': '删除规则',
+  'rules.flagsDefault': '无标志',
+  'flag.g': '全部匹配',
+  'flag.i': '忽略大小写',
+  'flag.m': '多行',
+  'flag.s': '点号匹配换行',
+  'flag.u': 'Unicode',
+  'flag.v': 'Unicode 集合',
+  'flag.y': '粘性',
+  'flag.d': '索引',
+  'rule.error.id': '规则 ID 必须非空且唯一。',
+  'rule.error.pattern': '匹配必须是非空且有效的 JavaScript 正则表达式。',
+  'rule.error.flags': '标志对该正则无效。',
+  'rule.error.group': '捕获组必须是非负整数。',
+  'rule.error.priority': '优先级必须是有限数字。',
+  'rule.error.exclude': '每行排除项都必须是有效的正则表达式。',
+  'preview.title': '预览',
+  'preview.run': '运行',
+  'preview.lead': '预览将发往模型的文本：敏感词与命中的规则会替换为随机的纯 PUA 字符 ID。这里显示的是临时模拟结果；实际请求使用当前会话自己的表。不发送请求，也不写入存储。',
+  'preview.sample': '样例文本',
+  'preview.output': '发送给模型的版本',
+  'preview.sequenceNote': '上面的 ID 是临时模拟的随机 PUA 串；实际发送时使用当前会话表中的随机 ID。私用区字符在部分字体中可能显示为方框或空白。',
+  'preview.noHits': '当前规则没有匹配到这段样例，所以保持原样。',
+  'preview.hits': '命中',
+  'preview.rule': '命中规则',
+  'preview.copy': '复制',
+  'preview.copied': '已复制',
+  loading: '正在加载配置…',
+  readOnly: '当前 profile 为只读。',
+  unavailable: '配置表单不可用。',
+  saving: '保存中…',
+  saved: '已保存。',
+  saveFailed: '保存失败，请检查输入后重试。',
+  note: '开关、敏感词与路径会自动保存；规则使用自己的「保存规则」按钮。存储、命令与引导说明设置会重启插件。',
+  'settings.overridden': '已覆盖',
+  'settings.reset': '恢复默认',
+  'settings.invalid': '请输入有效值',
+}
+
+interface ConfigSnapshot {
+  status?: 'loading' | 'ready' | 'unavailable'
+  writable?: boolean
+  value?: unknown
+  /** Composition layer the value resolves over; resetting a field reverts to it. */
+  base?: unknown
+  /** Raw user layer; a field's presence there marks it overridden. */
+  user?: unknown
+  revision?: number
+}
+
+type PathOp =
+  | { op: 'set'; path: string[]; value: unknown }
+  | { op: 'unset'; path: string[] }
+
+interface ConfigFormHandle {
+  getSnapshot?: () => ConfigSnapshot | undefined
+  subscribe?: (listener: () => void) => (() => void) | void
+  set?: (key: string, value: unknown) => Promise<boolean> | boolean
+  unset?: (key: string) => Promise<boolean> | boolean
+  mutate?: (ops: readonly PathOp[], expectedRevision?: number) => Promise<boolean> | boolean
+}
+
+interface ClientConfig {
+  enabled: boolean
+  exampleRule: boolean
+  caseSensitive: boolean
+  sensitiveWords: string[]
+  rules: unknown[]
+  persist: boolean
+  vaultPath: string
+  statePath: string
+  registerCommand: boolean
+  addGuidance: boolean
+}
+
+type BooleanKey = 'enabled' | 'caseSensitive' | 'persist' | 'registerCommand' | 'addGuidance'
+type RuleField = 'pattern' | 'flags' | 'group' | 'priority' | 'exclude'
+type RuleErrors = Record<string, string>
+type RuleFeedback = 'saved' | 'error' | null
+
+interface RuleDraft {
+  id: string
+  enabled: boolean
+  name: string
+  pattern: string
+  flags: string
+  group: string
+  priority: string
+  exclude: string
+  example: boolean
+}
+
+interface PreviewHit {
+  rule: string
+  match: string
+  token: string
+  index: number
+}
+
+type PreviewResult =
+  | { ok: true; text: string; hits: PreviewHit[] }
+  | { ok: false; error: string }
+
+const RULE_FIELDS: readonly RuleField[] = ['pattern', 'flags', 'group', 'priority', 'exclude']
+
+/**
+ * Mirrors EXAMPLE_RULES in src/lib/engine.ts. The built-in row is shown in the
+ * editor (read-only) and toggled through the `exampleRule` config field, the
+ * same way the reference plugin lists its shipped rules above user rules.
+ */
+const EXAMPLE_RULE = {
+  id: 'example-placeholder',
+  name: 'example-placeholder',
+  pattern: String.raw`\bEXAMPLE_SECRET_[A-Za-z0-9]+\b`,
+  flags: 'g',
+  group: 0,
+  priority: 10,
+  exclude: [] as string[],
+}
+
+/**
+ * Layout-only CSS for the settings surfaces. DSH's primitives style every
+ * control and its states; they do not provide the page/row composition this
+ * card needs (two-column switch rows, group spacing, field/list rhythm).
+ * Every selector is scoped under dsh-filterer-*, and every color/font token
+ * comes from the DSH theme. No control appearance is redefined here.
+ */
+const CSS = [
+  '.dsh-filterer-config{box-sizing:border-box;width:100%;max-width:960px;padding:4px 0;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:14px;line-height:22px}',
+  '.dsh-filterer-config *{box-sizing:border-box}',
+  '.dsh-filterer-settings{box-sizing:border-box;width:100%;max-width:960px;padding:4px 0;color:var(--dsw-alias-label-primary)}',
+  '.dsh-filterer-settings .dsh-filterer-config{padding:0}',
+  '.dsh-filterer-settings-title{margin:0;color:inherit;font-size:16px;font-weight:600;line-height:24px;letter-spacing:.01em}',
+  '.dsh-filterer-title{margin:0;color:inherit;font-size:16px;font-weight:600;line-height:24px;letter-spacing:.01em}',
+  '.dsh-filterer-intro{margin:4px 0 0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}',
+  '.dsh-filterer-intro+.dsh-filterer-group{margin-top:10px}',
+  '.dsh-filterer-group{display:flex;flex-direction:column;gap:10px}',
+  '.dsh-filterer-group+.dsh-filterer-group{margin-top:18px;padding-top:18px;border-top:1px solid var(--dsw-alias-border-l2)}',
+  '.dsh-filterer-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:10px 0}',
+  '.dsh-filterer-copy{display:flex;flex-direction:column;gap:2px;min-width:0}',
+  '.dsh-filterer-copy p{margin:0}',
+  '.dsh-filterer-label{font-size:14px;font-weight:400;line-height:22px;color:var(--dsw-alias-label-primary)}',
+  '.dsh-filterer-help{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+  '.dsh-filterer-warn{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-warn-primary)}',
+  '.dsh-filterer-error{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}',
+  '.dsh-filterer-note{margin:0 0 6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+  '.dsh-filterer-status{margin:14px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+  '.dsh-filterer-status[role="alert"]{color:var(--dsw-alias-state-error-primary)}',
+  '.dsh-filterer-field{display:flex;flex-direction:column;gap:6px;padding:4px 0}',
+  '.dsh-filterer-field-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+  '.dsh-filterer-field-head>.dsh-filterer-label{flex:1 1 auto;min-width:0}',
+  '.dsh-filterer-stack{display:flex;flex-direction:column;gap:6px}',
+  '.dsh-filterer-list-row{display:flex;align-items:center;gap:8px}',
+  '.dsh-filterer-list-control{flex:1 1 auto;min-width:0}',
+  '.dsh-filterer-flags-width{flex:none;width:72px}',
+  '.dsh-filterer-short-width{flex:none;width:104px}',
+  '.dsh-filterer-field-row{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 12px;align-items:start}',
+  '.dsh-filterer-field-label{padding-top:7px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
+  '.dsh-filterer-field-control{display:flex;flex-direction:column;gap:4px;min-width:0}',
+  '.dsh-filterer-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}',
+  '.dsh-filterer-path-field{display:flex;flex-direction:column;min-width:0}',
+  '.dsh-filterer-path-input{flex:none;width:320px;max-width:55%}',
+  '.dsh-filterer-row .dsh-filterer-path-input.dsh-filterer-path-invalid{border-color:var(--dsw-alias-state-error-primary)}',
+  '.dsh-filterer-path-input.dsh-filterer-path-disabled{opacity:.5}',
+  '.dsh-filterer-field-error{margin:0 0 4px;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}',
+  '.dsh-filterer-rule{display:flex;flex-direction:column;gap:8px;padding:14px 0;border-top:1px solid var(--dsw-alias-border-l2)}',
+  '.dsh-filterer-rule-id{margin:0;font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);word-break:break-all;user-select:text}',
+  '.dsh-filterer-rule-line{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}',
+  '.dsh-filterer-option-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}',
+  '.dsh-filterer-rule-switch{display:inline-flex;align-items:center;gap:8px;flex:none;margin-left:auto}',
+  '.dsh-filterer-rule-foot{display:flex;align-items:center;gap:12px;flex-wrap:wrap}',
+  '.dsh-filterer-ops{display:flex;gap:8px;margin-left:auto}',
+  '.dsh-filterer-rule-note{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+  '.dsh-filterer-rule-error{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}',
+  '.dsh-filterer-rules{display:flex;flex-direction:column;gap:8px}',
+  '.dsh-filterer-rules-head{display:flex;align-items:center;gap:8px;min-height:32px;flex-wrap:wrap}',
+  '.dsh-filterer-rules-title{margin:0;font-size:16px;font-weight:600;line-height:24px;letter-spacing:.01em;color:var(--dsw-alias-label-primary)}',
+  '.dsh-filterer-grow{flex:1 1 auto}',
+  '.dsh-filterer-preview{display:flex;flex-direction:column;gap:8px;padding-top:18px;margin-top:6px;border-top:1px solid var(--dsw-alias-border-l2)}',
+  '.dsh-filterer-preview-result{display:flex;flex-direction:column;gap:8px}',
+  '.dsh-filterer-hits{display:flex;flex-direction:column;gap:2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
+  '.dsh-filterer-hits p{margin:0}',
+  '@media (max-width:720px){.dsh-filterer-field-row{grid-template-columns:1fr;gap:4px}.dsh-filterer-field-label{padding-top:0}}',
+  '@media (max-width:520px){.dsh-filterer-row{gap:14px}}',
+].join('\n')
+
+function normalizeConfigValue(value: unknown): ClientConfig {
+  const source: Record<string, unknown> = value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {}
+  const bool = (key: BooleanKey, fallback: boolean): boolean =>
+    typeof source[key] === 'boolean' ? source[key] as boolean : fallback
+  return {
+    enabled: bool('enabled', false),
+    exampleRule: typeof source.exampleRule === 'boolean' ? source.exampleRule : false,
+    caseSensitive: bool('caseSensitive', true),
+    sensitiveWords: Array.isArray(source.sensitiveWords)
+      ? source.sensitiveWords.filter((word): word is string => typeof word === 'string')
+      : [],
+    rules: Array.isArray(source.rules) ? source.rules : [],
+    persist: bool('persist', true),
+    vaultPath: typeof source.vaultPath === 'string' ? source.vaultPath : '',
+    statePath: typeof source.statePath === 'string' ? source.statePath : '',
+    registerCommand: bool('registerCommand', true),
+    addGuidance: bool('addGuidance', true),
+  }
+}
+
+function wordsFromConfig(words: readonly string[]): string[] {
+  return words.length > 0 ? [...words] : ['']
+}
+
+function normalizeWords(rows: readonly string[]): string[] {
+  return rows.map(word => word.trim()).filter(Boolean)
+}
+
+function wordsKey(rows: readonly string[]): string {
+  return normalizeWords(rows).join('\n')
+}
+
+function layerField(layer: unknown, field: string): unknown {
+  if (layer === null || typeof layer !== 'object' || Array.isArray(layer)) return undefined
+  return (layer as Record<string, unknown>)[field]
+}
+
+function baseWords(base: unknown): string[] {
+  const value = layerField(base, 'sensitiveWords')
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : []
+}
+
+function hasControlChars(value: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(value)
+}
+
+function isOverridden(user: unknown, field: string): boolean {
+  return user !== null && typeof user === 'object' && !Array.isArray(user)
+    && Object.prototype.hasOwnProperty.call(user, field)
+}
+
+function exampleDraft(enabled: boolean): RuleDraft {
+  return {
+    id: EXAMPLE_RULE.id,
+    enabled,
+    name: EXAMPLE_RULE.name,
+    pattern: EXAMPLE_RULE.pattern,
+    flags: EXAMPLE_RULE.flags,
+    group: String(EXAMPLE_RULE.group),
+    priority: String(EXAMPLE_RULE.priority),
+    exclude: EXAMPLE_RULE.exclude.join('\n'),
+    example: true,
+  }
+}
+
+function ruleToDraft(rule: unknown, index: number, used: Set<string>): RuleDraft {
+  const source: Record<string, unknown> = rule !== null && typeof rule === 'object' && !Array.isArray(rule)
+    ? rule as Record<string, unknown>
+    : {}
+  const exclude = Array.isArray(source.exclude)
+    ? source.exclude.filter((entry): entry is string => typeof entry === 'string').join('\n')
+    : typeof source.exclude === 'string' ? source.exclude : ''
+  const baseId = typeof source.id === 'string' && source.id.trim() !== ''
+    ? source.id.trim()
+    : `rule-${index + 1}`
+  let id = baseId
+  let suffix = 2
+  while (used.has(id)) {
+    id = `${baseId}-${suffix}`
+    suffix += 1
+  }
+  used.add(id)
+  return {
+    id,
+    enabled: source.enabled !== false,
+    name: typeof source.name === 'string' ? source.name : '',
+    pattern: typeof source.pattern === 'string' ? source.pattern : '',
+    flags: typeof source.flags === 'string' ? source.flags : '',
+    group: typeof source.group === 'number' && Number.isFinite(source.group) ? String(source.group) : '0',
+    priority: typeof source.priority === 'number' && Number.isFinite(source.priority) ? String(source.priority) : '80',
+    exclude,
+    example: false,
+  }
+}
+
+function rulesToDrafts(rules: unknown[], exampleEnabled: boolean): RuleDraft[] {
+  const used = new Set<string>([EXAMPLE_RULE.id])
+  return [exampleDraft(exampleEnabled), ...rules.map((rule, index) => ruleToDraft(rule, index, used))]
+}
+
+function newRuleDraft(existing: readonly RuleDraft[]): RuleDraft {
+  const base = `rule-${Date.now().toString(36)}`
+  let id = base
+  let suffix = 2
+  while (existing.some(draft => draft.id === id)) {
+    id = `${base}-${suffix}`
+    suffix += 1
+  }
+  return { id, enabled: true, name: '', pattern: '', flags: 'g', group: '0', priority: '80', exclude: '', example: false }
+}
+
+function validateRuleDraft(draft: RuleDraft): { errors: Partial<Record<RuleField, string>>; rule?: Record<string, unknown> } {
+  const errors: Partial<Record<RuleField, string>> = {}
+  const pattern = draft.pattern
+  const flags = draft.flags
+  if (pattern.trim() === '') {
+    errors.pattern = 'rule.error.pattern'
+  } else {
+    try {
+      new RegExp(pattern, flags)
+    } catch {
+      try {
+        new RegExp(pattern)
+        errors.flags = 'rule.error.flags'
+      } catch {
+        errors.pattern = 'rule.error.pattern'
+      }
+    }
+  }
+  if (!/^\d+$/.test(draft.group.trim())) errors.group = 'rule.error.group'
+  const priority = Number(draft.priority)
+  if (draft.priority.trim() === '' || !Number.isFinite(priority)) errors.priority = 'rule.error.priority'
+  const excludes = draft.exclude.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const excludeFlags = flags.replace(/[gyd]/g, '')
+  for (const entry of excludes) {
+    try {
+      new RegExp(entry, excludeFlags)
+    } catch {
+      errors.exclude = 'rule.error.exclude'
+      break
+    }
+  }
+  if (Object.keys(errors).length > 0) return { errors }
+  const name = draft.name.trim()
+  const rule: Record<string, unknown> = { id: draft.id, enabled: draft.enabled, pattern }
+  if (name.length > 0) rule.name = name
+  if (flags.length > 0) rule.flags = flags
+  const group = Number(draft.group)
+  if (group !== 0) rule.group = group
+  if (priority !== 80) rule.priority = priority
+  if (excludes.length > 0) rule.exclude = excludes
+  return { errors, rule }
+}
+
+function overlaps(start: number, end: number, spans: readonly (readonly [number, number])[]): boolean {
+  for (const [otherStart, otherEnd] of spans) {
+    if (start < otherEnd && end > otherStart) return true
+  }
+  return false
+}
+
+interface PreviewOptions {
+  words: readonly string[]
+  caseSensitive: boolean
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function computePreview(drafts: RuleDraft[], sample: string, options: PreviewOptions): PreviewResult {
+  const compiled: { name: string; regex: RegExp; group: number; priority: number; excludes: RegExp[] }[] = []
+  // Literal words first, then custom rules, then the example rule: the same
+  // insertion order and priorities the host engine compiles.
+  for (const [index, word] of options.words.entries()) {
+    compiled.push({
+      name: `literal-${index + 1}`,
+      regex: new RegExp(escapeRegExp(word), options.caseSensitive ? 'gd' : 'gid'),
+      group: 0,
+      priority: 70,
+      excludes: [],
+    })
+  }
+  for (const draft of drafts) {
+    if (!draft.enabled) continue
+    const source = draft.example
+      ? { id: EXAMPLE_RULE.id, name: EXAMPLE_RULE.name, pattern: EXAMPLE_RULE.pattern, flags: EXAMPLE_RULE.flags, group: String(EXAMPLE_RULE.group), priority: String(EXAMPLE_RULE.priority), exclude: EXAMPLE_RULE.exclude.join('\n') }
+      : draft
+    if (!draft.example) {
+      const validation = validateRuleDraft(draft)
+      const firstError = RULE_FIELDS.map(field => validation.errors[field]).find(error => error !== undefined)
+      if (firstError !== undefined) return { ok: false, error: firstError }
+    }
+    const flags = `${source.flags.split('').filter(flag => !['g', 'y', 'd'].includes(flag)).join('')}gd`
+    const regex = new RegExp(source.pattern, flags)
+    const excludes = source.exclude.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+      .map(entry => new RegExp(entry, source.flags.replace(/[gyd]/g, '')))
+    compiled.push({
+      name: source.name.trim() || draft.id,
+      regex,
+      group: Number(source.group),
+      priority: Number(source.priority),
+      excludes,
+    })
+  }
+  const existing = puaSpans(sample)
+  const candidates: { start: number; end: number; value: string; priority: number; rule: string }[] = []
+  for (const rule of compiled) {
+    rule.regex.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = rule.regex.exec(sample)) !== null) {
+      if (match[0].length === 0) {
+        if (rule.regex.lastIndex === match.index) rule.regex.lastIndex += 1
+        continue
+      }
+      const value = match[rule.group]
+      const indices = match.indices?.[rule.group]
+      if (typeof value !== 'string' || value.length === 0 || indices === undefined) continue
+      const [start, end] = indices
+      if (end <= start || overlaps(start, end, existing)) continue
+      if (rule.excludes.some(regex => regex.test(value))) continue
+      candidates.push({ start, end, value, priority: rule.priority, rule: rule.name })
+    }
+  }
+  candidates.sort((left, right) =>
+    right.priority - left.priority
+    || left.start - right.start
+    || (right.end - right.start) - (left.end - left.start))
+  const selected: { start: number; end: number; value: string; priority: number; rule: string }[] = []
+  for (const candidate of candidates) {
+    if (overlaps(candidate.start, candidate.end, selected.map(item => [item.start, item.end] as [number, number]))) continue
+    selected.push(candidate)
+  }
+  selected.sort((left, right) => left.start - right.start)
+  // A throwaway table with a deterministic PRNG: the real ID lives in the
+  // current session's host-side table, which the settings page cannot see.
+  const enabledRules = drafts.filter(draft => draft.enabled && !draft.example).length
+    + (drafts.some(draft => draft.enabled && draft.example) ? 1 : 0)
+  const idLength = chooseIdLength(options.words.length + enabledRules, enabledRules > 0)
+  let seed = 0x9E3779B9
+  const random = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+  const table = new PuaTokenTable({ idLength, random })
+  const tokenizeValue = (value: string): string => {
+    if (!value.includes('\n') && !value.includes('\r')) return table.getToken(value, sample)
+    const parts = value.split(/(\r\n|\n|\r)/)
+    let output = ''
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index] ?? ''
+      if (index % 2 === 1) output += part
+      else if (part.length > 0) output += table.getToken(part, sample)
+    }
+    return output
+  }
+  let cursor = 0
+  let text = ''
+  const hits: PreviewHit[] = []
+  for (const hit of selected) {
+    text += sample.slice(cursor, hit.start)
+    const token = tokenizeValue(hit.value)
+    text += token
+    hits.push({ rule: hit.rule, match: hit.value, token, index: hit.start })
+    cursor = hit.end
+  }
+  text += sample.slice(cursor)
+  return { ok: true, text, hits }
+}
+
+function describeFlags(t: Translate, flags: string): string {
+  const parts: string[] = []
+  for (const flag of ['g', 'i', 'm', 's', 'u', 'v', 'y', 'd']) {
+    if (flags.includes(flag)) parts.push(t(`flag.${flag}`))
+  }
+  return parts.length > 0 ? parts.join(' · ') : t('rules.flagsDefault')
+}
+
+window.__ModuleLoader__.load({
+  id: PACKAGE_NAME,
+  factory(require) {
+    const React = require('react') as typeof ReactTypes
+    const h = React.createElement as (...args: any[]) => ReactTypes.ReactElement
+    const { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } = React
+    // DSH's shared UI primitives, resolved from the page's baseline module table.
+    // Their styles travel with the DSH bundles; only scoped layout CSS is ours.
+    const ui = require('@deepseek-ai/dsh-client-ui-primitives/client') as any
+    const {
+      Button,
+      CodeBlock,
+      IconChevronDownOutlineRegular,
+      IconChevronUpOutlineRegular,
+      IconPlusOutlineRegular,
+      IconTrashOutlineRegular,
+      InlineEditor,
+      Input,
+      Switch,
+      Tag,
+    } = ui
+
+    function SwitchRow(props: {
+      t: Translate
+      baseId: string
+      name: BooleanKey
+      labelKey: string
+      helpKey: string
+      checked: boolean
+      disabled: boolean
+      onChange: (next: boolean) => void
+    }): ReactTypes.ReactElement {
+      const { t, baseId, name, labelKey, helpKey, checked, disabled, onChange } = props
+      const labelId = `${baseId}-${name}-label`
+      const helpId = `${baseId}-${name}-help`
+      return h('div', { className: 'dsh-filterer-row', 'data-dsh-filterer-switch': name },
+        h('div', { className: 'dsh-filterer-copy' },
+          h('p', { id: labelId, className: 'dsh-filterer-label' }, t(labelKey)),
+          h('p', { id: helpId, className: 'dsh-filterer-help' }, t(helpKey)),
+        ),
+        h(Switch, {
+          checked,
+          onChange,
+          label: t(labelKey),
+          describedBy: helpId,
+          disabled,
+        }),
+      )
+    }
+
+    function PathRow(props: {
+      t: Translate
+      baseId: string
+      field: 'vaultPath' | 'statePath'
+      labelKey: string
+      helpKey: string
+      placeholderKey: string
+      value: string
+      invalid: boolean
+      disabled: boolean
+      onChange: (value: string) => void
+      onFocus: () => void
+      onBlur: () => void
+      onKeyDown: (event: ReactTypes.KeyboardEvent<HTMLInputElement>) => void
+    }): ReactTypes.ReactElement {
+      const { t, baseId, field, labelKey, helpKey, placeholderKey, value, invalid, disabled, onChange, onFocus, onBlur, onKeyDown } = props
+      const inputId = `${baseId}-${field === 'vaultPath' ? 'vault' : 'state'}`
+      const labelId = `${inputId}-label`
+      const helpId = `${inputId}-help`
+      const errorId = `${inputId}-error`
+      return h('div', { className: 'dsh-filterer-path-field', 'data-dsh-filterer-path': field },
+        h('div', { className: 'dsh-filterer-row' },
+          h('div', { className: 'dsh-filterer-copy' },
+            h('label', { id: labelId, htmlFor: inputId, className: 'dsh-filterer-label' }, t(labelKey)),
+            h('p', { id: helpId, className: 'dsh-filterer-help' }, t(helpKey)),
+          ),
+          h(Input, {
+            id: inputId,
+            className: 'dsh-filterer-path-input'
+              + (invalid ? ' dsh-filterer-path-invalid' : '')
+              + (disabled ? ' dsh-filterer-path-disabled' : ''),
+            type: 'text',
+            value,
+            placeholder: t(placeholderKey),
+            disabled,
+            spellCheck: false,
+            autoComplete: 'off',
+            'aria-invalid': invalid || undefined,
+            'aria-describedby': invalid ? `${helpId} ${errorId}` : helpId,
+            onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => onChange(event.target.value),
+            onFocus,
+            onBlur,
+            onKeyDown,
+          }),
+        ),
+        invalid
+          ? h('p', { id: errorId, className: 'dsh-filterer-field-error', role: 'alert' }, t('settings.invalid'))
+          : null,
+      )
+    }
+
+    function WordsField(props: {
+      t: Translate
+      baseId: string
+      rows: string[]
+      overridden: boolean
+      disabled: boolean
+      onEdit: (index: number, value: string) => void
+      onRemove: (index: number) => void
+      onAdd: () => void
+      onReset: () => void
+    }): ReactTypes.ReactElement {
+      const { t, baseId, rows, overridden, disabled, onEdit, onRemove, onAdd, onReset } = props
+      const helpId = `${baseId}-words-help`
+      return h('div', { className: 'dsh-filterer-field', 'data-dsh-filterer-field': 'sensitiveWords' },
+        h('div', { className: 'dsh-filterer-field-head' },
+          h('span', { id: `${baseId}-words-label`, className: 'dsh-filterer-label' }, t('field.sensitiveWords.label')),
+          overridden ? h(Tag, { tone: 'neutral' }, t('settings.overridden')) : null,
+          overridden
+            ? h(Button, { variant: 'ghost', size: 'sm', disabled, onClick: onReset }, t('settings.reset'))
+            : null,
+        ),
+        h('p', { id: helpId, className: 'dsh-filterer-help' }, t('field.sensitiveWords.help')),
+        rows.map((word, index) => h('div', { key: index, className: 'dsh-filterer-list-row', 'data-word-index': index },
+          h(Input, {
+            className: 'dsh-filterer-list-control',
+            value: word,
+            disabled,
+            spellCheck: false,
+            autoComplete: 'off',
+            'aria-label': `${t('field.sensitiveWords.label')} ${index + 1}`,
+            'aria-describedby': helpId,
+            onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => {
+              onEdit(index, event.target.value)
+            },
+          }),
+          rows.length > 1 || word !== ''
+            ? h(Button, {
+                variant: 'ghost',
+                size: 'sm',
+                icon: h(IconTrashOutlineRegular),
+                'aria-label': `${t('field.sensitiveWords.remove')} ${index + 1}`,
+                title: t('field.sensitiveWords.remove'),
+                disabled,
+                onClick: () => onRemove(index),
+              })
+            : null,
+        )),
+        h(Button, {
+          variant: 'outline',
+          size: 'sm',
+          icon: h(IconPlusOutlineRegular),
+          disabled,
+          onClick: onAdd,
+        }, t('field.sensitiveWords.add')),
+      )
+    }
+
+    function RuleEditor(props: {
+      t: Translate
+      drafts: RuleDraft[]
+      errors: RuleErrors
+      disabled: boolean
+      dirty: boolean
+      saving: boolean
+      feedback: RuleFeedback
+      words: readonly string[]
+      caseSensitive: boolean
+      onChange: (id: string, patch: Partial<RuleDraft>) => void
+      onAdd: () => void
+      onRemove: (id: string) => void
+      onMove: (id: string, delta: number) => void
+      onSave: () => void
+      onReset: () => void
+    }): ReactTypes.ReactElement {
+      const { t, drafts, errors, disabled, dirty, saving, feedback, words, caseSensitive, onChange, onAdd, onRemove, onMove, onSave, onReset } = props
+      const [sample, setSample] = useState('EMP-123456\ncontact alice@example.com\npassword = "hunter2"\nEXAMPLE_SECRET_ABCD1234')
+      const [preview, setPreview] = useState<PreviewResult | null>(null)
+      const [confirmReset, setConfirmReset] = useState(false)
+
+      useEffect(() => {
+        if (!dirty) setConfirmReset(false)
+      }, [dirty])
+
+      const errorFor = (draft: RuleDraft, field: RuleField): string | undefined => errors[`${draft.id}:${field}`]
+      const clearPreview = (): void => setPreview(null)
+      const editRule = (id: string, patch: Partial<RuleDraft>): void => {
+        clearPreview()
+        setConfirmReset(false)
+        onChange(id, patch)
+      }
+      const addRule = (): void => {
+        clearPreview()
+        setConfirmReset(false)
+        onAdd()
+      }
+      const removeRule = (id: string): void => {
+        clearPreview()
+        setConfirmReset(false)
+        onRemove(id)
+      }
+      const moveRule = (id: string, delta: number): void => {
+        clearPreview()
+        setConfirmReset(false)
+        onMove(id, delta)
+      }
+      const resetRules = (): void => {
+        if (!confirmReset) {
+          setConfirmReset(true)
+          return
+        }
+        setConfirmReset(false)
+        clearPreview()
+        onReset()
+      }
+      const runPreview = (): void => {
+        setPreview(computePreview(drafts, sample, { words, caseSensitive }))
+      }
+
+      const errorLine = (draft: RuleDraft, field: RuleField): ReactTypes.ReactElement | null => {
+        const error = errorFor(draft, field)
+        return error === undefined
+          ? null
+          : h('p', { className: 'dsh-filterer-rule-error', role: 'alert', 'data-rule-error': `${draft.id}:${field}` }, t(error))
+      }
+
+      const fieldBlock = (draft: RuleDraft, field: RuleField, labelKey: string, control: ReactTypes.ReactElement): ReactTypes.ReactElement =>
+        h('div', { className: 'dsh-filterer-field-row', 'data-rule-field': field },
+          h('span', { className: 'dsh-filterer-field-label' }, t(labelKey)),
+          h('div', { className: 'dsh-filterer-field-control' },
+            control,
+            errorLine(draft, field),
+          ),
+        )
+
+      const customDrafts = drafts.filter(draft => !draft.example)
+      const rows = drafts.map((draft) => {
+        const isExample = draft.example
+        const customIndex = customDrafts.findIndex(item => item.id === draft.id)
+        const first = customIndex <= 0
+        const last = customIndex === customDrafts.length - 1
+        const fieldsDisabled = disabled || isExample
+        const excludeRows = draft.exclude === '' ? [''] : draft.exclude.split('\n')
+        const addExclude = h(Button, {
+          variant: 'outline',
+          size: 'sm',
+          icon: h(IconPlusOutlineRegular),
+          'aria-label': `${t('rules.excludeAdd')} ${draft.id}`,
+          disabled: fieldsDisabled,
+          onClick: () => { editRule(draft.id, { exclude: [...excludeRows, ''].join('\n') }) },
+        }, t('rules.excludeAdd'))
+        const excludeControl = h('div', { className: 'dsh-filterer-stack' },
+          excludeRows.map((entry, index) => h('div', { key: index, className: 'dsh-filterer-list-row', 'data-exclude-index': index },
+            h(Input, {
+              className: 'dsh-filterer-list-control',
+              value: entry,
+              disabled: fieldsDisabled,
+              spellCheck: false,
+              autoComplete: 'off',
+              placeholder: t('rules.excludePlaceholder'),
+              'aria-label': `${t('rules.exclude')} ${draft.id} ${index + 1}`,
+              'aria-invalid': errorFor(draft, 'exclude') !== undefined || undefined,
+              onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => {
+                const next = excludeRows.slice()
+                next[index] = event.target.value
+                editRule(draft.id, { exclude: next.join('\n') })
+              },
+            }),
+            (excludeRows.length > 1 || entry !== '')
+              ? h(Button, {
+                  variant: 'ghost',
+                  size: 'sm',
+                  icon: h(IconTrashOutlineRegular),
+                  'aria-label': `${t('rules.excludeRemove')} ${draft.id} ${index + 1}`,
+                  title: t('rules.excludeRemove'),
+                  disabled: fieldsDisabled,
+                  onClick: () => {
+                    const next = excludeRows.slice()
+                    next.splice(index, 1)
+                    editRule(draft.id, { exclude: next.join('\n') })
+                  },
+                })
+              : null,
+            index === excludeRows.length - 1 ? addExclude : null,
+          )),
+        )
+        return h('div', { key: draft.id, className: 'dsh-filterer-rule', 'data-rule-id': draft.id, 'data-rule-example': isExample ? '1' : undefined },
+          h('p', { className: 'dsh-filterer-rule-id', title: t('rules.idHint') }, `${t('rules.id')}: ${draft.id}`),
+          h('div', { className: 'dsh-filterer-rule-line' },
+            isExample ? h(Tag, { tone: 'neutral' }, t('rules.example')) : null,
+            h('span', { className: 'dsh-filterer-field-label' }, t('rules.flags')),
+            h('div', { className: 'dsh-filterer-inline' },
+              h(Input, {
+                className: 'dsh-filterer-flags-width',
+                value: draft.flags,
+                disabled: fieldsDisabled,
+                spellCheck: false,
+                autoComplete: 'off',
+                title: t('rules.flagsHint'),
+                'aria-label': `${t('rules.flags')} ${draft.id}`,
+                'aria-invalid': errorFor(draft, 'flags') !== undefined || undefined,
+                onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => editRule(draft.id, { flags: event.target.value }),
+              }),
+              h('span', { className: 'dsh-filterer-help' }, describeFlags(t, draft.flags)),
+            ),
+            errorLine(draft, 'flags'),
+            h('span', { key: 'rule-enabled', className: 'dsh-filterer-rule-switch' },
+              h('span', { className: 'dsh-filterer-option-label' }, t('rules.enabled')),
+              h(Switch, {
+                checked: draft.enabled,
+                onChange: (next: boolean) => editRule(draft.id, { enabled: next }),
+                label: `${t('rules.enabled')} ${draft.id}`,
+                title: t('rules.enabled'),
+                disabled,
+              }),
+            ),
+          ),
+          fieldBlock(draft, 'pattern', 'rules.pattern', h(Input, {
+            value: draft.pattern,
+            disabled: fieldsDisabled,
+            spellCheck: false,
+            autoComplete: 'off',
+            placeholder: t('rules.patternPlaceholder'),
+            'aria-label': `${t('rules.pattern')} ${draft.id}`,
+            'aria-invalid': errorFor(draft, 'pattern') !== undefined || undefined,
+            onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => editRule(draft.id, { pattern: event.target.value }),
+          })),
+          fieldBlock(draft, 'exclude', 'rules.exclude', excludeControl),
+          h('div', { className: 'dsh-filterer-rule-line' },
+            h('span', { className: 'dsh-filterer-field-label' }, t('rules.group')),
+            h(Input, {
+              className: 'dsh-filterer-short-width',
+              value: draft.group,
+              disabled: fieldsDisabled,
+              spellCheck: false,
+              autoComplete: 'off',
+              inputMode: 'numeric',
+              'aria-label': `${t('rules.group')} ${draft.id}`,
+              'aria-invalid': errorFor(draft, 'group') !== undefined || undefined,
+              onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => editRule(draft.id, { group: event.target.value }),
+            }),
+            errorLine(draft, 'group'),
+            h('span', { className: 'dsh-filterer-field-label' }, t('rules.priority')),
+            h(Input, {
+              className: 'dsh-filterer-short-width',
+              value: draft.priority,
+              disabled: fieldsDisabled,
+              spellCheck: false,
+              autoComplete: 'off',
+              inputMode: 'decimal',
+              'aria-label': `${t('rules.priority')} ${draft.id}`,
+              'aria-invalid': errorFor(draft, 'priority') !== undefined || undefined,
+              onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => editRule(draft.id, { priority: event.target.value }),
+            }),
+            errorLine(draft, 'priority'),
+          ),
+          h('div', { className: 'dsh-filterer-field-row', 'data-rule-field': 'name' },
+            h('span', { className: 'dsh-filterer-field-label' }, t('rules.name')),
+            h('div', { className: 'dsh-filterer-field-control' },
+              h(Input, {
+                value: draft.name,
+                disabled: fieldsDisabled,
+                spellCheck: false,
+                autoComplete: 'off',
+                placeholder: t('rules.namePlaceholder'),
+                'aria-label': `${t('rules.name')} ${draft.id}`,
+                onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => editRule(draft.id, { name: event.target.value }),
+              }),
+            ),
+          ),
+          isExample
+            ? h('p', { className: 'dsh-filterer-rule-note' }, t('rules.exampleNote'))
+            : h('div', { className: 'dsh-filterer-rule-foot' },
+              h('div', { className: 'dsh-filterer-ops' },
+                h(Button, {
+                variant: 'ghost', size: 'sm', icon: h(IconChevronUpOutlineRegular),
+                title: t('rules.moveUp'), 'aria-label': `${t('rules.moveUp')} ${draft.id}`,
+                'data-rule-action': 'up', disabled: disabled || saving || first,
+                onClick: () => moveRule(draft.id, -1),
+                }),
+                h(Button, {
+                variant: 'ghost', size: 'sm', icon: h(IconChevronDownOutlineRegular),
+                title: t('rules.moveDown'), 'aria-label': `${t('rules.moveDown')} ${draft.id}`,
+                'data-rule-action': 'down', disabled: disabled || saving || last,
+                onClick: () => moveRule(draft.id, 1),
+                }),
+                h(Button, {
+                variant: 'ghost', size: 'sm', icon: h(IconTrashOutlineRegular),
+                title: t('rules.remove'), 'aria-label': `${t('rules.remove')} ${draft.id}`,
+                'data-rule-action': 'remove', disabled: disabled || saving,
+                onClick: () => removeRule(draft.id),
+                }),
+              ),
+            ),
+        )
+      })
+
+      const statusLine = feedback === 'error'
+        ? h('p', { className: 'dsh-filterer-error', role: 'alert' }, t('rules.saveFailed'))
+        : feedback === 'saved'
+          ? h('p', { className: 'dsh-filterer-help', role: 'status' }, t('rules.saved'))
+          : dirty
+            ? h('p', { className: 'dsh-filterer-warn', role: 'status' }, t('rules.unsaved'))
+            : h('p', { className: 'dsh-filterer-help', role: 'status' }, t('rules.unchanged'))
+
+      const rulesCard = h('section', { className: 'dsh-filterer-rules', 'data-dsh-filterer-rules': '1' },
+        h('div', { className: 'dsh-filterer-rules-head' },
+          h('h3', { className: 'dsh-filterer-rules-title' }, t('rules.title')),
+          h(Tag, { tone: 'neutral' }, String(drafts.length)),
+          h('span', { className: 'dsh-filterer-grow', 'aria-hidden': 'true' }),
+          h(Button, {
+            variant: 'ghost', size: 'md', icon: h(IconPlusOutlineRegular),
+            disabled: disabled || saving, onClick: addRule,
+          }, t('rules.add')),
+          h(Button, {
+            variant: 'primary', size: 'md',
+            disabled: disabled || saving || !dirty, onClick: onSave,
+          }, saving ? t('rules.saving') : t('rules.save')),
+          h(Button, {
+            variant: 'outline', size: 'md', title: t('rules.reset'),
+            'data-armed': confirmReset ? '1' : undefined,
+            disabled: disabled || saving || !dirty, onClick: resetRules,
+          }, confirmReset ? t('rules.resetConfirm') : t('rules.reset')),
+        ),
+        h('p', { className: 'dsh-filterer-help' }, t('rules.idHint')),
+        h('p', { className: 'dsh-filterer-help' }, t('rules.flagsHint')),
+        drafts.length > 0 ? h('div', null, rows) : h('p', { className: 'dsh-filterer-help' }, t('rules.empty')),
+        statusLine,
+      )
+
+      const previewCard = h('section', { className: 'dsh-filterer-preview', 'data-dsh-filterer-preview': '1' },
+        h('div', { className: 'dsh-filterer-rules-head' },
+          h('h3', { className: 'dsh-filterer-rules-title' }, t('preview.title')),
+          h('span', { className: 'dsh-filterer-grow', 'aria-hidden': 'true' }),
+          h(Button, {
+            variant: 'outline', size: 'md',
+            disabled: disabled || saving, onClick: runPreview,
+          }, t('preview.run')),
+        ),
+        h('p', { className: 'dsh-filterer-help' }, t('preview.lead')),
+        h('div', { className: 'dsh-filterer-field', 'data-dsh-filterer-field': 'previewSample' },
+          h('span', { className: 'dsh-filterer-label' }, t('preview.sample')),
+          disabled
+            ? h(CodeBlock, {
+                code: sample,
+                copyLabel: t('preview.copy'),
+                copiedLabel: t('preview.copied'),
+              })
+            : h(InlineEditor, {
+                value: sample,
+                label: t('preview.sample'),
+                onChange: (value: string) => {
+                  setSample(value)
+                  clearPreview()
+                },
+                onSave: () => { runPreview() },
+                onCancel: () => {},
+              }),
+        ),
+        preview === null
+          ? null
+          : preview.ok === false
+            ? h('p', { className: 'dsh-filterer-error', role: 'alert' }, t(preview.error))
+            : h('div', { className: 'dsh-filterer-preview-result', 'data-dsh-filterer-preview-result': '1' },
+              h('p', { className: 'dsh-filterer-help' }, t('preview.output')),
+              h(CodeBlock, {
+                code: preview.text,
+                copyLabel: t('preview.copy'),
+                copiedLabel: t('preview.copied'),
+              }),
+              h('p', { className: 'dsh-filterer-help' }, preview.hits.length === 0
+                ? t('preview.noHits')
+                : `${t('preview.hits')}: ${preview.hits.length}`),
+              preview.hits.length === 0
+                ? null
+                : h('div', { className: 'dsh-filterer-hits' },
+                  preview.hits.map((hit, index) => h('p', { key: index, 'data-preview-hit': index },
+                    `${t('preview.rule')}: ${hit.rule} → ${hit.token.replace(/\s+/g, ' ')} · ${hit.match.replace(/\s+/g, ' ').slice(0, 80)}`))),
+              h('p', { className: 'dsh-filterer-help' }, t('preview.sequenceNote')),
+            ),
+      )
+
+      return h('div', { 'data-dsh-filterer-rule-editor': '1' }, rulesCard, previewCard)
+    }
+
+    function ConfigCard(props: {
+      t: Translate
+      form: ConfigFormHandle
+      withStyle?: boolean
+    }): ReactTypes.ReactElement | null {
+      const { t, form, withStyle = true } = props
+      const baseId = useId()
+      const subscribe = useCallback((listener: () => void) => {
+        try {
+          return form.subscribe?.(listener) ?? (() => {})
+        } catch {
+          return () => {}
+        }
+      }, [form])
+      const getSnapshot = useCallback(() => {
+        try {
+          return form.getSnapshot?.()
+        } catch {
+          return undefined
+        }
+      }, [form])
+      const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+      const status = snapshot?.status ?? 'loading'
+      const ready = status === 'ready'
+      const writable = ready && snapshot?.writable === true
+      const config = normalizeConfigValue(snapshot?.value)
+      const savedWordsKey = config.sensitiveWords.join('\n')
+      const savedRulesSignature = JSON.stringify({ rules: config.rules, exampleRule: config.exampleRule })
+      const [wordsRows, setWordsRows] = useState<string[]>(() => wordsFromConfig(config.sensitiveWords))
+      const [vaultDraft, setVaultDraft] = useState(config.vaultPath)
+      const [stateDraft, setStateDraft] = useState(config.statePath)
+      const [ruleDrafts, setRuleDrafts] = useState<RuleDraft[]>(() => rulesToDrafts(config.rules, config.exampleRule))
+      const [rulesDirty, setRulesDirty] = useState(false)
+      const [ruleErrors, setRuleErrors] = useState<RuleErrors>({})
+      const [rulesFeedback, setRulesFeedback] = useState<RuleFeedback>(null)
+      const [pending, setPending] = useState<string | null>(null)
+      const [autoBusy, setAutoBusy] = useState<string | null>(null)
+      const [feedback, setFeedback] = useState<'saved' | 'error' | null>(null)
+      const [vaultInvalid, setVaultInvalid] = useState(false)
+      const [stateInvalid, setStateInvalid] = useState(false)
+      const wordsBaselineRef = useRef(savedWordsKey)
+      const vaultBaselineRef = useRef(config.vaultPath)
+      const stateBaselineRef = useRef(config.statePath)
+
+      useEffect(() => {
+        setRuleDrafts(rulesToDrafts(config.rules, config.exampleRule))
+        setRulesDirty(false)
+        setRuleErrors({})
+        setRulesFeedback(null)
+      }, [savedRulesSignature])
+
+      // Adopt accepted values when they changed underneath, without clobbering
+      // edits the user has typed since the previous accepted value.
+      useEffect(() => {
+        const previous = wordsBaselineRef.current
+        if (savedWordsKey === previous) return
+        wordsBaselineRef.current = savedWordsKey
+        setWordsRows(current => wordsKey(current) === savedWordsKey ? wordsFromConfig(config.sensitiveWords) : current)
+      }, [savedWordsKey])
+
+      useEffect(() => {
+        const previous = vaultBaselineRef.current
+        if (config.vaultPath === previous) return
+        vaultBaselineRef.current = config.vaultPath
+        setVaultDraft(current => {
+          const trimmed = current.trim()
+          return trimmed === previous || trimmed === config.vaultPath ? config.vaultPath : current
+        })
+      }, [config.vaultPath])
+
+      useEffect(() => {
+        const previous = stateBaselineRef.current
+        if (config.statePath === previous) return
+        stateBaselineRef.current = config.statePath
+        setStateDraft(current => {
+          const trimmed = current.trim()
+          return trimmed === previous || trimmed === config.statePath ? config.statePath : current
+        })
+      }, [config.statePath])
+
+      const saveField = useCallback(async (key: string, value: unknown): Promise<void> => {
+        if (pending !== null || !writable || typeof form.set !== 'function') return
+        setPending(key)
+        setFeedback(null)
+        try {
+          const accepted = await form.set(key, value)
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setFeedback('error')
+        } finally {
+          setPending(null)
+        }
+      }, [form, pending, writable])
+
+      const saveWords = useCallback(async (rows: readonly string[]): Promise<void> => {
+        if (!writable) return
+        const words = normalizeWords(rows)
+        if (words.join('\n') === savedWordsKey) return
+        setAutoBusy('sensitiveWords')
+        setFeedback(null)
+        try {
+          let accepted = false
+          if (typeof form.set === 'function') {
+            accepted = await form.set('sensitiveWords', words)
+          } else if (typeof form.mutate === 'function') {
+            accepted = await form.mutate([{ op: 'set', path: ['sensitiveWords'], value: words }], snapshot?.revision)
+          }
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setFeedback('error')
+        } finally {
+          setAutoBusy(current => current === 'sensitiveWords' ? null : current)
+        }
+      }, [form, savedWordsKey, snapshot?.revision, writable])
+
+      const commitPath = useCallback(async (field: 'vaultPath' | 'statePath', raw: string): Promise<void> => {
+        if (!writable) return
+        const setInvalid = field === 'vaultPath' ? setVaultInvalid : setStateInvalid
+        if (hasControlChars(raw)) {
+          setInvalid(true)
+          return
+        }
+        setInvalid(false)
+        const value = raw.trim()
+        const saved = field === 'vaultPath' ? config.vaultPath : config.statePath
+        if (value === saved) {
+          if (field === 'vaultPath') setVaultDraft(saved)
+          else setStateDraft(saved)
+          return
+        }
+        setAutoBusy(field)
+        setFeedback(null)
+        try {
+          let accepted = false
+          if (value === '') {
+            if (typeof form.unset === 'function') {
+              accepted = await form.unset(field)
+            } else if (typeof form.mutate === 'function') {
+              accepted = await form.mutate([{ op: 'unset', path: [field] }], snapshot?.revision)
+            } else if (typeof form.set === 'function') {
+              accepted = await form.set(field, '')
+            }
+          } else if (typeof form.set === 'function') {
+            accepted = await form.set(field, value)
+          } else if (typeof form.mutate === 'function') {
+            accepted = await form.mutate([{ op: 'set', path: [field], value }], snapshot?.revision)
+          }
+          if (accepted) {
+            if (field === 'vaultPath') setVaultDraft(value)
+            else setStateDraft(value)
+          }
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setFeedback('error')
+        } finally {
+          setAutoBusy(current => current === field ? null : current)
+        }
+      }, [config.statePath, config.vaultPath, form, snapshot?.revision, writable])
+
+      const resetWords = useCallback(async (): Promise<void> => {
+        if (!writable) return
+        setAutoBusy('sensitiveWords')
+        setFeedback(null)
+        const base = snapshot?.base
+        const baseWordsValue = baseWords(base)
+        setWordsRows(wordsFromConfig(baseWordsValue))
+        try {
+          let accepted = false
+          if (typeof form.mutate === 'function') {
+            accepted = await form.mutate([{ op: 'unset', path: ['sensitiveWords'] }], snapshot?.revision)
+          } else if (typeof form.set === 'function') {
+            accepted = await form.set('sensitiveWords', baseWordsValue)
+          }
+          if (!accepted) setWordsRows(wordsFromConfig(config.sensitiveWords))
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setWordsRows(wordsFromConfig(config.sensitiveWords))
+          setFeedback('error')
+        } finally {
+          setAutoBusy(current => current === 'sensitiveWords' ? null : current)
+        }
+      }, [config.sensitiveWords, form, snapshot?.base, snapshot?.revision, writable])
+
+      // Sensitive words are volatile: save them shortly after typing stops.
+      // Blur and Enter commit immediately through the handlers below.
+      useEffect(() => {
+        if (!ready || !writable || autoBusy !== null || wordsKey(wordsRows) === savedWordsKey) return
+        const timer = setTimeout(() => { void saveWords(wordsRows) }, 700)
+        return () => clearTimeout(timer)
+      }, [ready, writable, autoBusy, wordsRows, savedWordsKey, saveWords])
+
+      const editRule = useCallback((id: string, patch: Partial<RuleDraft>): void => {
+        setRuleDrafts(previous => previous.map(draft => draft.id === id ? { ...draft, ...patch } : draft))
+        setRulesDirty(true)
+        setRuleErrors({})
+        setRulesFeedback(null)
+      }, [])
+
+      const addRule = useCallback((): void => {
+        setRuleDrafts(previous => [...previous, newRuleDraft(previous)])
+        setRulesDirty(true)
+        setRuleErrors({})
+        setRulesFeedback(null)
+      }, [])
+
+      const removeRule = useCallback((id: string): void => {
+        setRuleDrafts(previous => previous.filter(draft => draft.id !== id || draft.example))
+        setRulesDirty(true)
+        setRuleErrors({})
+        setRulesFeedback(null)
+      }, [])
+
+      const moveRule = useCallback((id: string, delta: number): void => {
+        setRuleDrafts(previous => {
+          const custom = previous.filter(draft => !draft.example)
+          const index = custom.findIndex(draft => draft.id === id)
+          const target = index + delta
+          if (index < 0 || target < 0 || target >= custom.length) return previous
+          const next = custom.slice()
+          const swap = next[index]!
+          next[index] = next[target]!
+          next[target] = swap
+          return [...previous.filter(draft => draft.example), ...next]
+        })
+        setRulesDirty(true)
+        setRuleErrors({})
+        setRulesFeedback(null)
+      }, [])
+
+      const resetRules = useCallback((): void => {
+        setRuleDrafts(rulesToDrafts(config.rules, config.exampleRule))
+        setRulesDirty(false)
+        setRuleErrors({})
+        setRulesFeedback(null)
+      }, [config.rules, config.exampleRule])
+
+      const saveRules = useCallback(async (): Promise<void> => {
+        if (pending !== null || !writable) return
+        const errors: RuleErrors = {}
+        const normalized: unknown[] = []
+        for (const draft of ruleDrafts) {
+          if (draft.example) continue
+          const result = validateRuleDraft(draft)
+          for (const field of RULE_FIELDS) {
+            const error = result.errors[field]
+            if (error !== undefined) errors[`${draft.id}:${field}`] = error
+          }
+          if (result.rule !== undefined) normalized.push(result.rule)
+        }
+        setRuleErrors(errors)
+        if (Object.keys(errors).length > 0) {
+          setRulesFeedback('error')
+          return
+        }
+        const exampleDraftState = ruleDrafts.find(draft => draft.example)
+        const exampleRule = exampleDraftState === undefined ? config.exampleRule : exampleDraftState.enabled
+        setPending('rules')
+        setRulesFeedback(null)
+        try {
+          let accepted = false
+          const ops: { op: 'set'; path: string[]; value: unknown }[] = [
+            { op: 'set', path: ['exampleRule'], value: exampleRule },
+            { op: 'set', path: ['rules'], value: normalized },
+          ]
+          if (typeof form.mutate === 'function') {
+            accepted = await form.mutate(ops, snapshot?.revision)
+          } else if (typeof form.set === 'function') {
+            accepted = true
+            for (const op of ops) {
+              const key = op.path[0]
+              if (key === undefined) continue
+              const ok = await form.set(key, op.value)
+              if (!ok) {
+                accepted = false
+                break
+              }
+            }
+          }
+          setRulesFeedback(accepted ? 'saved' : 'error')
+          if (accepted) setRulesDirty(false)
+        } catch {
+          setRulesFeedback('error')
+        } finally {
+          setPending(null)
+        }
+      }, [config.exampleRule, form, pending, ruleDrafts, snapshot?.revision, writable])
+
+      if (status === 'unavailable') return null
+      if (!ready) {
+        return h('div', { className: 'dsh-filterer-config', 'data-dsh-filterer-config': '1' },
+          withStyle ? h('style', { key: 'style' }, CSS) : null,
+          h('p', { className: 'dsh-filterer-note', role: 'status' }, t('loading')),
+        )
+      }
+
+      const locked = !writable
+      const busy = pending !== null || autoBusy !== null
+      // Switches and rule saves lock the card while in flight; the path rows
+      // also lock during their own auto-save, while sensitive words stay
+      // editable and save shortly after typing stops.
+      const controlsDisabled = locked || pending !== null
+      const pathDisabled = controlsDisabled || autoBusy !== null
+      const toggle = (key: BooleanKey, next: boolean): void => {
+        if (controlsDisabled) return
+        void saveField(key, next)
+      }
+      const groupTitle = (key: string): string => `${baseId}-${key}-title`
+      const editWord = (index: number, value: string): void => {
+        setWordsRows(previous => previous.map((word, position) => position === index ? value : word))
+        setFeedback(null)
+      }
+      const addWord = (): void => {
+        setWordsRows(previous => [...previous, ''])
+        setFeedback(null)
+      }
+      const removeWord = (index: number): void => {
+        setWordsRows(previous => {
+          const next = previous.slice()
+          next.splice(index, 1)
+          return next.length > 0 ? next : ['']
+        })
+        setFeedback(null)
+      }
+      const commitWords = (): void => { void saveWords(wordsRows) }
+      const overriddenWords = isOverridden(snapshot?.user, 'sensitiveWords')
+
+      const general = h('div', { key: 'general', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('general'), 'data-dsh-filterer-group': 'general' },
+        h('h3', { id: groupTitle('general'), className: 'dsh-filterer-title' }, t('group.general')),
+        h(SwitchRow, {
+          t, baseId, name: 'enabled', labelKey: 'field.enabled.label', helpKey: 'field.enabled.help',
+          checked: config.enabled, disabled: controlsDisabled, onChange: (next: boolean) => toggle('enabled', next),
+        }),
+        h(SwitchRow, {
+          t, baseId, name: 'caseSensitive', labelKey: 'field.caseSensitive.label', helpKey: 'field.caseSensitive.help',
+          checked: config.caseSensitive, disabled: controlsDisabled, onChange: (next: boolean) => toggle('caseSensitive', next),
+        }),
+      )
+
+      const rulesGroup = h('div', { key: 'rules', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('rules'), 'data-dsh-filterer-group': 'rules' },
+        h('h3', { id: groupTitle('rules'), className: 'dsh-filterer-title' }, t('group.rules')),
+        h('div', {
+          'data-dsh-filterer-words': '1',
+          onBlur: (event: ReactTypes.FocusEvent) => {
+            const related = event?.relatedTarget as Node | null | undefined
+            if (related !== null && related !== undefined
+              && typeof event?.currentTarget?.contains === 'function' && event.currentTarget.contains(related)) return
+            commitWords()
+          },
+          onKeyDown: (event: ReactTypes.KeyboardEvent) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              commitWords()
+            }
+          },
+        }, h(WordsField, {
+          t, baseId, rows: wordsRows, overridden: overriddenWords, disabled: controlsDisabled,
+          onEdit: editWord, onRemove: removeWord, onAdd: addWord,
+          onReset: () => { void resetWords() },
+        })),
+        h(RuleEditor, {
+          t, drafts: ruleDrafts, errors: ruleErrors, disabled: controlsDisabled,
+          dirty: rulesDirty, saving: pending === 'rules', feedback: rulesFeedback,
+          words: normalizeWords(wordsRows),
+          caseSensitive: config.caseSensitive,
+          onChange: editRule, onAdd: addRule, onRemove: removeRule, onMove: moveRule,
+          onSave: () => { void saveRules() }, onReset: resetRules,
+        }),
+      )
+
+      const storageGroup = h('div', { key: 'storage', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('storage'), 'data-dsh-filterer-group': 'storage' },
+        h('h3', { id: groupTitle('storage'), className: 'dsh-filterer-title' }, t('group.storage')),
+        h(SwitchRow, {
+          t, baseId, name: 'persist', labelKey: 'field.persist.label', helpKey: 'field.persist.help',
+          checked: config.persist, disabled: controlsDisabled, onChange: (next: boolean) => toggle('persist', next),
+        }),
+        h(SwitchRow, {
+          t, baseId, name: 'registerCommand', labelKey: 'field.registerCommand.label', helpKey: 'field.registerCommand.help',
+          checked: config.registerCommand, disabled: controlsDisabled, onChange: (next: boolean) => toggle('registerCommand', next),
+        }),
+        h(SwitchRow, {
+          t, baseId, name: 'addGuidance', labelKey: 'field.addGuidance.label', helpKey: 'field.addGuidance.help',
+          checked: config.addGuidance, disabled: controlsDisabled, onChange: (next: boolean) => toggle('addGuidance', next),
+        }),
+        h(PathRow, {
+          t, baseId, field: 'vaultPath',
+          labelKey: 'field.vaultPath.label', helpKey: 'field.vaultPath.help', placeholderKey: 'field.vaultPath.placeholder',
+          value: vaultDraft, invalid: vaultInvalid, disabled: pathDisabled,
+          onChange: (value: string) => { setVaultDraft(value); setFeedback(null) },
+          onFocus: () => { if (vaultInvalid) setVaultInvalid(false) },
+          onBlur: () => { void commitPath('vaultPath', vaultDraft) },
+          onKeyDown: (event: ReactTypes.KeyboardEvent<HTMLInputElement>) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void commitPath('vaultPath', vaultDraft)
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              setVaultDraft(config.vaultPath)
+              setVaultInvalid(false)
+            }
+          },
+        }),
+        h(PathRow, {
+          t, baseId, field: 'statePath',
+          labelKey: 'field.statePath.label', helpKey: 'field.statePath.help', placeholderKey: 'field.statePath.placeholder',
+          value: stateDraft, invalid: stateInvalid, disabled: pathDisabled,
+          onChange: (value: string) => { setStateDraft(value); setFeedback(null) },
+          onFocus: () => { if (stateInvalid) setStateInvalid(false) },
+          onBlur: () => { void commitPath('statePath', stateDraft) },
+          onKeyDown: (event: ReactTypes.KeyboardEvent<HTMLInputElement>) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void commitPath('statePath', stateDraft)
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              setStateDraft(config.statePath)
+              setStateInvalid(false)
+            }
+          },
+        }),
+      )
+
+      const statusText = busy
+        ? t('saving')
+        : feedback === 'saved'
+          ? t('saved')
+          : feedback === 'error'
+            ? t('saveFailed')
+            : t('note')
+
+      return h('div', { className: 'dsh-filterer-config', 'data-dsh-filterer-config': '1' },
+        withStyle ? h('style', { key: 'style' }, CSS) : null,
+        locked ? h('p', { className: 'dsh-filterer-note', role: 'status' }, t('readOnly')) : null,
+        h('p', { className: 'dsh-filterer-intro' }, t('intro')),
+        general,
+        rulesGroup,
+        storageGroup,
+        h('p', { className: 'dsh-filterer-status', role: feedback === 'error' ? 'alert' : 'status', 'data-dsh-filterer-status': '1' }, statusText),
+      )
+    }
+
+    function SettingsPanel(props: {
+      t: Translate
+      form: ConfigFormHandle
+    }): ReactTypes.ReactElement {
+      const { t, form } = props
+      return h('div', { className: 'dsh-filterer-settings', 'data-dsh-filterer-settings': '1' },
+        h('style', { key: 'style' }, CSS),
+        h('h2', { className: 'dsh-filterer-settings-title' }, t('section')),
+        h(ConfigCard, { t, form, withStyle: false }),
+      )
+    }
+
+    function apply(ctx: any): void {
+      ctx.effect(() => ctx.locale.register(LOCALE_NAMESPACE, { en: EN, zh: ZH }), 'dsh-filterer: dictionaries')
+      ctx.inject(['configForms'], (withConfigForms: any) => {
+        const configForms = withConfigForms.configForms
+        if (configForms === undefined || configForms === null
+          || typeof configForms.get !== 'function'
+          || typeof configForms.whileServed !== 'function') return
+        const slots = withConfigForms.slots
+        if (slots === undefined || slots === null
+          || typeof slots.inject !== 'function'
+          || typeof slots.register !== 'function') return
+        let form: ConfigFormHandle
+        try {
+          form = configForms.get(CONFIG_NAMESPACE) as ConfigFormHandle
+        } catch {
+          return
+        }
+        if (form === undefined || form === null) return
+        const boundT = (props: any): Translate => typeof props?.t === 'function' ? props.t : ctx.locale.bind(LOCALE_NAMESPACE)
+        const BoundConfigCard = (props: any) => h(ConfigCard, { ...props, t: boundT(props), form })
+        const BoundSettingsPanel = (props: any) => h(SettingsPanel, { ...props, t: boundT(props), form })
+        withConfigForms.effect(
+          () => configForms.whileServed([CONFIG_NAMESPACE], () => {
+            const disposeCard = slots.inject('plugins.bundle.config', () => slots.register({
+              name: 'plugins.bundle.config',
+              key: PACKAGE_NAME,
+              locale: LOCALE_NAMESPACE,
+            }, BoundConfigCard))
+            const disposeSection = slots.inject('settings.section', () => slots.register({
+              name: 'settings.section',
+              id: 'dsh-filterer',
+              order: 50,
+              locale: LOCALE_NAMESPACE,
+              label: () => ctx.locale.bind(LOCALE_NAMESPACE)('section'),
+            }, BoundSettingsPanel))
+            return () => {
+              if (typeof disposeCard === 'function') disposeCard()
+              if (typeof disposeSection === 'function') disposeSection()
+            }
+          }),
+          'dsh-filterer: configuration surfaces',
+        )
+      })
+    }
+
+    return {
+      inject: ['slots', 'locale'],
+      apply,
+    }
+  },
+})

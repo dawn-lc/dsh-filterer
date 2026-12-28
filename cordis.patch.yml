@@ -1,0 +1,16 @@
+- insert:
+    - id: dsh-filterer
+      name: dsh-filterer
+      config:
+        # 全局默认关闭，避免影响同一 profile 下的其他智能体；
+        # 在需要过滤的会话中运行 /filter on 或 /filter workspace on 开启。
+        enabled: false
+        # 不内置任何真实敏感值检测规则；规则由用户通过 sensitiveWords / rules 编写。
+        # 设为 true 仅启用示例占位符规则（EXAMPLE_SECRET_<8位以上字母数字>）。
+        exampleRule: false
+        caseSensitive: true
+        sensitiveWords: []
+        rules: []
+        persist: true
+        registerCommand: true
+        addGuidance: true

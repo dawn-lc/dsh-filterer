@@ -1,0 +1,14 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="dsh-filterer">
+  <!-- Original shield-and-filter glyph on a gradient backplate matching the sibling DSH plugin icons. -->
+  <defs>
+    <linearGradient id="dsh-filterer-backplate" x1="18" y1="7" x2="18" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6BD1FF"/>
+      <stop offset="1" stop-color="#3554E4"/>
+    </linearGradient>
+  </defs>
+  <rect x="7" y="7" width="22" height="22" rx="4" fill="url(#dsh-filterer-backplate)" fill-opacity="0.88"/>
+  <g transform="translate(18 18) scale(0.88) translate(-18 -18.85)" stroke="#FFFFFF" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 10.6 24.7 13v5.5c0 4-2.5 6.8-6.7 8.6-4.2-1.8-6.7-4.6-6.7-8.6V13L18 10.6Z"/>
+    <path d="M14.6 16h6.8M14.6 19h4.4M14.6 22h2.4" stroke-width="2.05"/>
+  </g>
+</svg>

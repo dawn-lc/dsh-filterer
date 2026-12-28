@@ -1,0 +1,1048 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import test from 'node:test'
+
+import { Config } from '../dist/index.js'
+import { makePrimitivesStub, normalizeChildren } from './support/client-harness.mjs'
+
+const bundle = fs.readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8')
+const source = fs.readFileSync(new URL('../src/client/index.ts', import.meta.url), 'utf8')
+
+function createReactMock() {
+  const state = { index: 0, values: [], refs: [] }
+  const react = {
+    createElement(type, props, ...children) {
+      const childList = children.length > 0
+        ? children
+        : (props && props.children !== undefined ? normalizeChildren(props.children) : [])
+      const merged = { ...(props ?? {}), children: childList }
+      if (typeof type === 'function') return type(merged)
+      return { type, props: props ?? {}, children: childList }
+    },
+    useCallback(fn) { return fn },
+    useEffect() {},
+    useId() { return 'test-id' },
+    useState(initial) {
+      const index = state.index++
+      if (!(index in state.values)) state.values[index] = typeof initial === 'function' ? initial() : initial
+      return [state.values[index], (next) => {
+        state.values[index] = typeof next === 'function' ? next(state.values[index]) : next
+      }]
+    },
+    useRef(initial) {
+      const index = state.index++
+      if (!(index in state.refs)) state.refs[index] = { current: initial }
+      return state.refs[index]
+    },
+    useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot() },
+  }
+  return {
+    react,
+    beginRender() { state.index = 0 },
+    resetAll() { state.index = 0; state.values = []; state.refs = [] },
+  }
+}
+
+function collect(node, predicate, out = []) {
+  if (node === null || node === undefined || typeof node === 'boolean') return out
+  if (Array.isArray(node)) {
+    for (const item of node) collect(item, predicate, out)
+    return out
+  }
+  if (typeof node !== 'object') return out
+  if (predicate(node)) out.push(node)
+  for (const child of node.children ?? []) collect(child, predicate, out)
+  return out
+}
+
+function find(node, predicate) { return collect(node, predicate)[0] }
+
+function textOf(node) {
+  const parts = []
+  const visit = (value) => {
+    if (value === null || value === undefined || typeof value === 'boolean') return
+    if (Array.isArray(value)) { value.forEach(visit); return }
+    if (typeof value === 'string' || typeof value === 'number') { parts.push(String(value)); return }
+    if (typeof value === 'object') {
+      if (value.type === 'style') return
+      ;(value.children ?? []).forEach(visit)
+    }
+  }
+  visit(node)
+  return parts.join('')
+}
+
+function same(actual, expected) { assert.equal(JSON.stringify(actual), JSON.stringify(expected)) }
+
+// The only classes the plugin may use: scoped layout wrappers around DSH
+// primitives. Control appearance, states and feedback stay with the primitives.
+const LAYOUT_CLASSES = [
+  'dsh-filterer-config',
+  'dsh-filterer-settings',
+  'dsh-filterer-settings-title',
+  'dsh-filterer-title',
+  'dsh-filterer-intro',
+  'dsh-filterer-group',
+  'dsh-filterer-row',
+  'dsh-filterer-copy',
+  'dsh-filterer-label',
+  'dsh-filterer-help',
+  'dsh-filterer-warn',
+  'dsh-filterer-error',
+  'dsh-filterer-field',
+  'dsh-filterer-field-head',
+  'dsh-filterer-stack',
+  'dsh-filterer-list-row',
+  'dsh-filterer-list-control',
+  'dsh-filterer-flags-width',
+  'dsh-filterer-short-width',
+  'dsh-filterer-field-row',
+  'dsh-filterer-field-label',
+  'dsh-filterer-field-control',
+  'dsh-filterer-inline',
+  'dsh-filterer-rule',
+  'dsh-filterer-rule-id',
+  'dsh-filterer-rule-line',
+  'dsh-filterer-option-label',
+  'dsh-filterer-rule-switch',
+  'dsh-filterer-rule-foot',
+  'dsh-filterer-ops',
+  'dsh-filterer-rule-note',
+  'dsh-filterer-rule-error',
+  'dsh-filterer-note',
+  'dsh-filterer-path-field',
+  'dsh-filterer-path-input',
+  'dsh-filterer-path-invalid',
+  'dsh-filterer-path-disabled',
+  'dsh-filterer-field-error',
+  'dsh-filterer-rules',
+  'dsh-filterer-rules-head',
+  'dsh-filterer-rules-title',
+  'dsh-filterer-grow',
+  'dsh-filterer-preview',
+  'dsh-filterer-preview-result',
+  'dsh-filterer-hits',
+  'dsh-filterer-status',
+]
+const LAYOUT_CLASS_SET = new Set(LAYOUT_CLASSES)
+
+/** Selectors of the layout stylesheet, one rule per line plus one-line media blocks. */
+function selectorsOf(css) {
+  const selectors = []
+  for (const raw of css.split('\n')) {
+    const line = raw.trim()
+    if (line === '') continue
+    if (line.startsWith('@media')) {
+      const open = line.indexOf('{')
+      const close = line.lastIndexOf('}')
+      assert.ok(open > 0 && close > open, `media rule shape: ${line}`)
+      const inner = line.slice(open + 1, close)
+      const ruleRe = /([^{}]+)\{[^{}]*\}/g
+      let match
+      let consumed = 0
+      while ((match = ruleRe.exec(inner)) !== null) {
+        selectors.push(...match[1].split(',').map(item => item.trim()).filter(Boolean))
+        consumed += match[0].length
+      }
+      assert.equal(consumed, inner.length, 'media query contains only simple scoped rules')
+      continue
+    }
+    const open = line.indexOf('{')
+    assert.ok(open > 0, `unexpected CSS line: ${line}`)
+    selectors.push(...line.slice(0, open).split(',').map(item => item.trim()).filter(Boolean))
+  }
+  return selectors
+}
+
+const DEFAULT_VALUE = {
+  enabled: false,
+  exampleRule: false,
+  caseSensitive: true,
+  sensitiveWords: ['SECRET'],
+  rules: [{ name: 'emp', pattern: 'EMP-\\d+', flags: 'g' }],
+  persist: true,
+  vaultPath: '',
+  statePath: '',
+  registerCommand: true,
+  addGuidance: true,
+}
+
+function mountClient(overrides = {}) {
+  const reactMock = createReactMock()
+  const primitives = makePrimitivesStub()
+  let definition
+  new Function('window', bundle)({
+    __ModuleLoader__: {
+      load(value) { definition = value },
+    },
+  })
+  assert.equal(definition.id, 'dsh-filterer')
+  const plugin = definition.factory(name => {
+    if (name === 'react') return reactMock.react
+    if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return primitives
+    throw new Error(`unexpected module ${name}`)
+  })
+  const snapshot = {
+    status: overrides.status ?? 'ready',
+    writable: overrides.writable ?? true,
+    revision: overrides.revision ?? 3,
+    base: overrides.base ?? { ...DEFAULT_VALUE, rules: [], sensitiveWords: [] },
+    user: overrides.user ?? {},
+    value: overrides.value ?? { ...DEFAULT_VALUE },
+  }
+  const calls = []
+  const mutations = []
+  const state = { setResult: true, mutateResult: true }
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: () => () => {},
+    set: async (key, value) => { calls.push([key, value]); return state.setResult },
+    mutate: async (ops, revision) => { mutations.push([ops, revision]); return state.mutateResult },
+  }
+  const registrations = []
+  const dictionaries = {}
+  const slots = {
+    inject(_name, callback) { callback(); return () => {} },
+    register(meta, component) { registrations.push({ meta, component }); return () => {} },
+  }
+  const configForms = {
+    namespace: undefined,
+    namespaces: undefined,
+    get(namespace) { this.namespace = namespace; return form },
+    whileServed(namespaces, callback) { this.namespaces = namespaces; return callback() },
+  }
+  const effects = []
+  const child = {
+    slots,
+    configForms,
+    effect(callback) { const dispose = callback(); effects.push(dispose); return dispose },
+  }
+  const ctx = {
+    locale: {
+      register(namespace, value) { dictionaries[namespace] = value; return () => {} },
+      bind(namespace) { return key => dictionaries[namespace]?.en?.[key] ?? key },
+    },
+    effect(callback) { return callback() },
+    inject(names, callback) { if (names.includes('configForms')) callback(child) },
+  }
+  plugin.apply(ctx)
+  const bundleCard = registrations.find(item => item.meta.name === 'plugins.bundle.config')
+  const section = registrations.find(item => item.meta.name === 'settings.section')
+  const render = (component) => {
+    reactMock.beginRender()
+    return component({ view: 'page' })
+  }
+  return {
+    plugin, reactMock, primitives, snapshot, form, calls, mutations, state, registrations, dictionaries,
+    slots, configForms, effects, bundleCard, section,
+    renderCard: () => render(bundleCard.component),
+    renderSection: () => render(section.component),
+  }
+}
+
+test('Config export is usable by the Host configuration service', () => {
+  assert.ok(Config !== undefined && Config !== null)
+  if (typeof Config === 'function') {
+    const value = Config({ enabled: true, sensitiveWords: ['SECRET'] })
+    assert.equal(typeof value, 'object')
+  } else {
+    assert.equal(typeof Config['~standard']?.validate, 'function')
+    const result = Config['~standard'].validate({ enabled: true, sensitiveWords: ['SECRET'] })
+    assert.equal(result.value.enabled, true)
+    assert.deepEqual(result.value.sensitiveWords, ['SECRET'])
+  }
+})
+
+test('client bundle resolves DSH primitives through the loader and avoids inline style objects', () => {
+  for (const marker of ['__ModuleLoader__', 'plugins.bundle.config', 'settings.section', 'configForms', 'dsh-filterer']) {
+    assert.ok(bundle.includes(marker), marker)
+  }
+  assert.doesNotMatch(bundle, /require\(['\"]node:/)
+  assert.ok(bundle.includes("require('@deepseek-ai/dsh-client-ui-primitives/client')"), 'bundle requires DSH primitives through the loader')
+  for (const name of ['Button', 'CodeBlock', 'InlineEditor', 'Input', 'Switch', 'Tag']) {
+    assert.ok(bundle.includes(name), `bundle uses the ${name} primitive`)
+  }
+  for (const name of ['SettingsForm', 'SettingsFormModel', 'SettingsValueField']) {
+    assert.ok(!bundle.includes(name), `bundle no longer depends on ${name}`)
+    assert.ok(!source.includes(name), `source no longer depends on ${name}`)
+  }
+  assert.ok(!/\bstyle\s*:\s*\{/.test(bundle), 'no inline style objects in the bundle')
+  assert.ok(!/<style[\s>]/.test(bundle), 'no raw style tag strings in the bundle')
+  assert.match(source, /require\('@deepseek-ai\/dsh-client-ui-primitives\/client'\)/)
+  assert.ok(source.includes("h('style', { key: 'style' }, CSS)"), 'scoped layout CSS is injected through a style element')
+  assert.ok(!/\bstyle\s*:\s*\{/.test(source), 'no inline style objects in the source')
+  assert.ok(!/<style[\s>]/.test(source), 'no raw style tag strings in the source')
+})
+
+test('client layout CSS is scoped, token-only and keeps controls on primitives', () => {
+  const h = mountClient()
+  let tree = h.renderCard()
+  const styleNodes = collect(tree, node => node.type === 'style')
+  assert.equal(styleNodes.length, 1, 'the card injects one scoped style element')
+  const css = styleNodes[0].children.join('')
+  assert.equal(typeof css, 'string')
+  assert.ok(css.length > 0)
+
+  // Every selector is scoped under the plugin prefix; no global or bare selectors.
+  const selectors = selectorsOf(css)
+  assert.ok(selectors.length > 20)
+  for (const selector of selectors) {
+    assert.match(selector, /^\.dsh-filterer-[a-z0-9-]+(?:$|[\s>+~:[.])/, `scoped selector: ${selector}`)
+  }
+  // CSS and both builds only use whitelisted layout classes.
+  const cssClasses = [...css.matchAll(/\.([a-zA-Z_][\w-]*)/g)].map(match => match[1])
+  assert.ok(cssClasses.length > 20)
+  for (const name of cssClasses) assert.ok(LAYOUT_CLASS_SET.has(name), `whitelisted CSS class ${name}`)
+  const sourceClasses = [...source.matchAll(/className:\s*'([^']+)'/g)].map(match => match[1])
+  assert.ok(sourceClasses.length > 20)
+  for (const name of sourceClasses) assert.ok(LAYOUT_CLASS_SET.has(name), `whitelisted source class ${name}`)
+  const bundleClasses = [...bundle.matchAll(/className:\s*"([^"]+)"/g)].map(match => match[1])
+  assert.ok(bundleClasses.length > 20)
+  for (const name of bundleClasses) assert.ok(LAYOUT_CLASS_SET.has(name), `whitelisted bundle class ${name}`)
+
+  // Layout/typography only: colors and fonts ride DSH tokens, never literals.
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css), 'no hex colors')
+  assert.ok(!/\b(?:rgba?|hsla?)\(/.test(css), 'no rgb/hsl colors')
+  assert.ok(!/\b(?:white|black|red|blue|green|gray|grey|orange|yellow|purple|pink|transparent)\b/i.test(css), 'no color keywords')
+  for (const declaration of css.matchAll(/(?:^|[;{])\s*(color|background(?:-color)?|border(?:-top|-right|-bottom|-left)?(?:-color)?|outline(?:-color)?|box-shadow|text-shadow)\s*:\s*([^;}]+)/g)) {
+    const property = declaration[1]
+    const value = declaration[2].trim()
+    assert.match(value, /^(?:inherit|var\(--dsw-[a-z0-9-]+\)|1px solid var\(--dsw-[a-z0-9-]+\))$/, `${property}: ${value} uses DSH tokens only`)
+  }
+  // No old hand-drawn control selectors, state overrides or painted chrome.
+  assert.ok(!/\.dsh-filterer-(?:switch|button|textarea|input|mono|toggle|pre|badge|footer)\b/.test(css), 'no old custom control selectors')
+  assert.ok(!/::?(?:after|before|placeholder|focus|hover|disabled|checked)\b/.test(css), 'no control pseudo-element/state overrides')
+  assert.ok(!/\b(?:appearance|box-shadow|cursor|outline|transition|animation)\s*:/.test(css), 'no control chrome overrides')
+  assert.ok(!/\bbackground(?:-color)?\s*:/.test(css), 'no background painting')
+  assert.ok(!/\[type\s*=/.test(css), 'no raw input-type selectors')
+
+  // The layout rules that primitives do not supply are present.
+  for (const needle of [
+    '.dsh-filterer-row{display:flex;align-items:center;justify-content:space-between;gap:24px',
+    '.dsh-filterer-group+.dsh-filterer-group{margin-top:18px;padding-top:18px',
+    '.dsh-filterer-settings{box-sizing:border-box;width:100%;max-width:960px;padding:4px 0',
+    '.dsh-filterer-settings-title{margin:0;color:inherit;font-size:16px;font-weight:600;line-height:24px;letter-spacing:.01em}',
+    '.dsh-filterer-intro{margin:4px 0 0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}',
+    '.dsh-filterer-intro+.dsh-filterer-group{margin-top:10px}',
+    '.dsh-filterer-label{font-size:14px;font-weight:400;line-height:22px;color:var(--dsw-alias-label-primary)}',
+    '.dsh-filterer-help{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+    '.dsh-filterer-field-label{padding-top:7px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
+    '.dsh-filterer-path-input{flex:none;width:320px;max-width:55%}',
+    '.dsh-filterer-row .dsh-filterer-path-input.dsh-filterer-path-invalid{border-color:var(--dsw-alias-state-error-primary)}',
+    '.dsh-filterer-field-error{margin:0 0 4px;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}',
+    '.dsh-filterer-status{margin:14px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+    '.dsh-filterer-field-row{display:grid;grid-template-columns:max-content minmax(0,1fr)',
+    '.dsh-filterer-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}',
+    '.dsh-filterer-rules{display:flex;flex-direction:column;gap:8px}',
+    '.dsh-filterer-preview{display:flex;flex-direction:column;gap:8px',
+    '@media (max-width:520px){.dsh-filterer-row{gap:14px}}',
+  ]) {
+    assert.ok(css.includes(needle), needle)
+  }
+  // Controls stay primitives in the rendered tree.
+  assert.equal(find(tree, node => node.type === h.primitives.SettingsForm), undefined)
+  assert.equal(find(tree, node => node.type === h.primitives.SettingsValueField), undefined)
+  assert.equal(collect(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save words and paths').length, 0)
+  assert.ok(find(tree, node => node.type === h.primitives.Switch))
+  assert.ok(find(tree, node => node.type === h.primitives.Input))
+  const vaultInput = find(tree, node => node.type === h.primitives.Input && node.props.id === 'test-id-vault')
+  const stateInput = find(tree, node => node.type === h.primitives.Input && node.props.id === 'test-id-state')
+  assert.ok(vaultInput)
+  assert.ok(stateInput)
+  assert.equal(vaultInput.props.className, 'dsh-filterer-path-input')
+  assert.equal(stateInput.props.className, 'dsh-filterer-path-input')
+  assert.ok(find(tree, node => node.type === h.primitives.InlineEditor))
+  const runButton = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Run')
+  assert.ok(runButton)
+  runButton.props.onClick()
+  tree = h.renderCard()
+  assert.ok(find(tree, node => node.type === h.primitives.CodeBlock))
+
+  // The settings section injects the stylesheet once and reuses the card.
+  const sectionTree = h.renderSection()
+  assert.equal(collect(sectionTree, node => node.type === 'style').length, 1)
+})
+
+test('client module registers both surfaces without a staged settings model', () => {
+  const h = mountClient()
+  assert.deepEqual(h.plugin.inject, ['slots', 'locale'])
+  assert.ok(h.bundleCard)
+  assert.equal(h.bundleCard.meta.name, 'plugins.bundle.config')
+  assert.equal(h.bundleCard.meta.key, 'dsh-filterer')
+  assert.equal(h.bundleCard.meta.locale, 'dshFilterer')
+  assert.equal(typeof h.bundleCard.component, 'function')
+  assert.ok(h.section)
+  assert.equal(h.section.meta.name, 'settings.section')
+  assert.equal(h.section.meta.id, 'dsh-filterer')
+  assert.equal(h.section.meta.order, 50)
+  assert.equal(h.section.meta.locale, 'dshFilterer')
+  assert.equal(typeof h.section.meta.label, 'function')
+  assert.equal(h.section.meta.label(), 'Sensitive filter')
+  assert.equal(typeof h.section.component, 'function')
+  assert.equal(h.configForms.namespace, 'dsh-filterer')
+  assert.equal(h.configForms.namespaces.join(','), 'dsh-filterer')
+
+  const { en, zh } = h.dictionaries.dshFilterer
+  assert.equal(Object.keys(en).sort().join(','), Object.keys(zh).sort().join(','))
+  for (const key of Object.keys(en)) {
+    assert.ok(typeof en[key] === 'string' && en[key].length > 0, `en ${key}`)
+    assert.ok(typeof zh[key] === 'string' && zh[key].length > 0, `zh ${key}`)
+  }
+  for (const key of [
+    'settings.overridden', 'settings.reset', 'settings.invalid',
+    'field.sensitiveWords.add', 'field.sensitiveWords.remove',
+    'rules.excludeAdd', 'rules.excludeRemove', 'preview.copy', 'preview.copied',
+  ]) {
+    assert.ok(typeof en[key] === 'string' && en[key].length > 0, `en has ${key}`)
+  }
+
+  assert.equal(h.effects.length, 1)
+  assert.equal(typeof h.effects[0], 'function')
+})
+
+test('settings section renders the same primitive configuration card', () => {
+  const h = mountClient()
+  const tree = h.renderSection()
+  assert.equal(tree.type, 'div')
+  assert.equal(tree.props['data-dsh-filterer-settings'], '1')
+  const heading = find(tree, node => node.type === 'h2')
+  assert.ok(heading)
+  assert.equal(textOf(heading), 'Sensitive filter')
+  const config = find(tree, node => node.props?.['data-dsh-filterer-config'] === '1')
+  assert.ok(config)
+  assert.equal(find(tree, node => node.type === h.primitives.SettingsForm), undefined)
+  assert.ok(find(tree, node => node.type === h.primitives.Input && node.props.id === 'test-id-vault'))
+  assert.ok(find(tree, node => node.type === h.primitives.Input && node.props.id === 'test-id-state'))
+})
+
+test('toggles save through configForms.set and report save feedback', async () => {
+  const h = mountClient()
+  let tree = h.renderCard()
+  assert.equal(tree.type, 'div')
+  assert.equal(tree.props['data-dsh-filterer-config'], '1')
+  assert.equal(find(tree, node => node.type === h.primitives.SettingsForm), undefined)
+  assert.equal(collect(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save words and paths').length, 0)
+  assert.ok(textOf(tree).includes('Rules are applied to every non-structural field of a model request; only text matched by a rule is replaced.'))
+
+  const groups = collect(tree, node => typeof node.props?.['data-dsh-filterer-group'] === 'string')
+  assert.equal(groups.map(node => node.props['data-dsh-filterer-group']).join(','), 'general,rules,storage')
+  for (const group of groups) {
+    const key = group.props['data-dsh-filterer-group']
+    assert.equal(group.props.role, 'group')
+    assert.equal(group.props['aria-labelledby'], `test-id-${key}-title`)
+    const title = find(group, node => node.type === 'h3')
+    assert.ok(title)
+    assert.equal(title.props.id, `test-id-${key}-title`)
+  }
+
+  const status = () => find(tree, node => node.props?.['data-dsh-filterer-status'] === '1')
+  assert.equal(status().props.role, 'status')
+  assert.equal(textOf(status()), 'Switches, sensitive words and paths save automatically. Rules use their own Save rules button. Storage, command and guidance settings restart the plugin.')
+
+  const general = groups[0]
+  const switches = collect(general, node => node.type === h.primitives.Switch)
+  assert.equal(switches.length, 2)
+  assert.equal(switches[0].props.label, 'Global default switch')
+  assert.equal(switches[0].props.checked, false)
+  assert.equal(switches[0].props.disabled, false)
+  assert.equal(switches[0].props.describedBy, 'test-id-enabled-help')
+  assert.equal(switches[1].props.label, 'Case-sensitive literal words')
+  assert.ok(textOf(general).includes('Off by default. Use /filter in a conversation to opt in for that session or workspace.'))
+
+  switches[0].props.onChange(true)
+  await Promise.resolve()
+  await Promise.resolve()
+  same(h.calls[0], ['enabled', true])
+  assert.equal(h.mutations.length, 0)
+  tree = h.renderCard()
+  assert.equal(textOf(status()), 'Saved.')
+
+  h.state.setResult = false
+  const switchesAgain = collect(tree, node => node.type === h.primitives.Switch)
+  const caseSensitive = switchesAgain.find(node => node.props.label === 'Case-sensitive literal words')
+  assert.ok(caseSensitive)
+  caseSensitive.props.onChange(false)
+  await Promise.resolve()
+  await Promise.resolve()
+  same(h.calls[1], ['caseSensitive', false])
+  tree = h.renderCard()
+  assert.equal(status().props.role, 'alert')
+  assert.equal(textOf(status()), 'Save failed. Check the values and try again.')
+})
+
+test('loading, unavailable and read-only profiles render the primitive states', () => {
+  const h = mountClient({ status: 'loading', value: { ...DEFAULT_VALUE, rules: [] } })
+  let tree = h.renderCard()
+  assert.equal(tree.type, 'div')
+  assert.equal(tree.props['data-dsh-filterer-config'], '1')
+  assert.equal(find(tree, node => node.type === h.primitives.SettingsForm), undefined)
+  const loading = find(tree, node => node.props?.role === 'status')
+  assert.ok(loading)
+  assert.equal(textOf(loading), 'Loading configuration…')
+
+  h.snapshot.status = 'unavailable'
+  assert.equal(h.renderCard(), null)
+
+  h.snapshot.status = 'ready'
+  h.snapshot.writable = false
+  tree = h.renderCard()
+  assert.equal(find(tree, node => node.type === h.primitives.SettingsForm), undefined)
+  assert.ok(textOf(tree).includes('This profile is read-only.'))
+  const switches = collect(tree, node => node.type === h.primitives.Switch)
+  assert.equal(switches.length, 6)
+  assert.ok(switches.every(node => node.props.disabled === true))
+  assert.equal(find(tree, node => node.type === h.primitives.InlineEditor), undefined)
+  const codeBlocks = collect(tree, node => node.type === h.primitives.CodeBlock)
+  assert.ok(codeBlocks.some(node => node.props.code.includes('EXAMPLE_SECRET_ABCD1234')))
+  const buttons = collect(tree, node => node.type === h.primitives.Button)
+  assert.ok(buttons.length > 0)
+  assert.ok(buttons.every(node => node.props.disabled === true))
+  const inputs = collect(tree, node => node.type === h.primitives.Input)
+  assert.ok(inputs.length > 0)
+  assert.ok(inputs.every(node => node.props.disabled === true))
+  const vaultInput = find(tree, node => node.type === h.primitives.Input && node.props.id === 'test-id-vault')
+  const stateInput = find(tree, node => node.type === h.primitives.Input && node.props.id === 'test-id-state')
+  assert.ok(vaultInput)
+  assert.ok(stateInput)
+  assert.equal(vaultInput.props.disabled, true)
+  assert.equal(stateInput.props.disabled, true)
+  assert.equal(vaultInput.props.className, 'dsh-filterer-path-input dsh-filterer-path-disabled')
+  assert.equal(stateInput.props.className, 'dsh-filterer-path-input dsh-filterer-path-disabled')
+})
+
+test('sensitive words and paths save automatically on blur, Enter and reset', async () => {
+  const h = mountClient()
+  let tree = h.renderCard()
+  const wordsFieldOf = (current) => find(current, node => node.props?.['data-dsh-filterer-field'] === 'sensitiveWords')
+  const wordsWrapperOf = (current) => find(current, node => node.props?.['data-dsh-filterer-words'] === '1')
+  const pathWrapperOf = (current, field) => find(current, node => node.props?.['data-dsh-filterer-path'] === field)
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  const wordsField = wordsFieldOf(tree)
+  assert.ok(wordsField)
+  assert.ok(textOf(wordsField).includes('One word per field. They are replaced wherever they occur in a request content field; changes save automatically.'))
+  let wordInputs = collect(wordsField, node => node.type === h.primitives.Input)
+  assert.equal(wordInputs.length, 1)
+  assert.equal(wordInputs[0].props.value, 'SECRET')
+  assert.equal(wordInputs[0].props['aria-label'], 'Sensitive words 1')
+  assert.equal(find(wordsField, node => node.type === h.primitives.Tag), undefined)
+
+  // Typing then leaving the field writes the list without a save button.
+  wordInputs[0].props.onChange({ target: { value: 'SECRET2' } })
+  tree = h.renderCard()
+  wordsWrapperOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['sensitiveWords', ['SECRET2']])
+
+  // Add and remove are list edits; leaving the field persists the normalized list.
+  const addWord = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && textOf(node) === 'Add word')
+  assert.ok(addWord)
+  addWord.props.onClick()
+  tree = h.renderCard()
+  wordInputs = collect(wordsFieldOf(tree), node => node.type === h.primitives.Input)
+  assert.equal(wordInputs.length, 2)
+  assert.equal(wordInputs[1].props.value, '')
+  wordInputs[1].props.onChange({ target: { value: 'TOKEN' } })
+  tree = h.renderCard()
+  wordsWrapperOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['sensitiveWords', ['SECRET2', 'TOKEN']])
+
+  const removeWord = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && node.props['aria-label'] === 'Remove word 1')
+  assert.ok(removeWord)
+  removeWord.props.onClick()
+  tree = h.renderCard()
+  wordsWrapperOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['sensitiveWords', ['TOKEN']])
+
+  // The reset control unsets the user layer and restores the composition value.
+  h.snapshot.user = { sensitiveWords: ['TOKEN'] }
+  tree = h.renderCard()
+  const badge = find(wordsFieldOf(tree), node => node.type === h.primitives.Tag)
+  assert.ok(badge)
+  assert.equal(textOf(badge), 'Overridden')
+  const resetWords = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && textOf(node) === 'Reset to default')
+  assert.ok(resetWords)
+  resetWords.props.onClick()
+  await flush()
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['sensitiveWords'] }], 3])
+  tree = h.renderCard()
+  assert.equal(collect(wordsFieldOf(tree), node => node.type === h.primitives.Input)[0].props.value, '')
+
+  // Path fields are compact two-column rows with native Inputs: label + help on
+  // the left, input on the right. They write on blur and Enter, revert on Escape,
+  // reject control characters inline and unset when emptied.
+  h.snapshot.user = {}
+  tree = h.renderCard()
+  const pathInputsOf = (current) => ({
+    vault: find(current, node => node.type === h.primitives.Input && node.props.id === 'test-id-vault'),
+    state: find(current, node => node.type === h.primitives.Input && node.props.id === 'test-id-state'),
+  })
+  let pathInputs = pathInputsOf(tree)
+  assert.ok(pathInputs.vault)
+  assert.ok(pathInputs.state)
+  assert.equal(pathInputs.vault.props.value, '')
+  assert.equal(pathInputs.vault.props.placeholder, 'Profile data directory')
+  assert.equal(pathInputs.vault.props.disabled, false)
+  assert.equal(pathInputs.vault.props['aria-invalid'], undefined)
+  assert.equal(pathInputs.vault.props['aria-describedby'], 'test-id-vault-help')
+  assert.equal(pathInputs.vault.props.className, 'dsh-filterer-path-input')
+  assert.equal(pathInputs.state.props.value, '')
+  assert.equal(pathInputs.state.props.placeholder, 'Profile data directory')
+  assert.equal(pathInputs.state.props.className, 'dsh-filterer-path-input')
+
+  const vaultRow = pathWrapperOf(tree, 'vaultPath')
+  assert.equal(vaultRow.props.className, 'dsh-filterer-path-field')
+  const vaultLabel = find(vaultRow, node => node.type === 'label')
+  assert.ok(vaultLabel)
+  assert.equal(vaultLabel.props.htmlFor, 'test-id-vault')
+  assert.equal(textOf(vaultLabel), 'Vault file path')
+  assert.ok(textOf(vaultRow).includes('Leave empty to use the profile data directory. Changes save automatically and restart the plugin.'))
+  const stateRow = pathWrapperOf(tree, 'statePath')
+  const stateLabel = find(stateRow, node => node.type === 'label')
+  assert.ok(stateLabel)
+  assert.equal(stateLabel.props.htmlFor, 'test-id-state')
+  assert.equal(textOf(stateLabel), 'Session/workspace state file path')
+
+  // Blur commits the trimmed path through form.set.
+  pathInputs.vault.props.onChange({ target: { value: '  /vault.json  ' } })
+  tree = h.renderCard()
+  pathInputsOf(tree).vault.props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['vaultPath', '/vault.json'])
+  assert.equal(pathInputsOf(h.renderCard()).vault.props.value, '/vault.json')
+
+  // Enter prevents the default and commits the trimmed draft.
+  pathInputsOf(tree).vault.props.onChange({ target: { value: '/vault-enter.json' } })
+  tree = h.renderCard()
+  let prevented = false
+  pathInputsOf(tree).vault.props.onKeyDown({ key: 'Enter', preventDefault() { prevented = true } })
+  await flush()
+  assert.equal(prevented, true)
+  same(h.calls.at(-1), ['vaultPath', '/vault-enter.json'])
+  assert.equal(pathInputsOf(h.renderCard()).vault.props.value, '/vault-enter.json')
+  // The host pushes the accepted value back into the configuration snapshot.
+  h.snapshot.value = { ...h.snapshot.value, vaultPath: '/vault-enter.json' }
+
+  // A control character is rejected on commit: inline error, invalid border,
+  // no write, draft kept. Escape restores the accepted value and clears it.
+  const callCount = h.calls.length
+  pathInputsOf(tree).vault.props.onChange({ target: { value: '/tmp/ignored\u0000.json' } })
+  tree = h.renderCard()
+  pathInputsOf(tree).vault.props.onBlur()
+  tree = h.renderCard()
+  assert.equal(h.calls.length, callCount, 'an invalid path is not written')
+  assert.equal(pathInputsOf(tree).vault.props.value, '/tmp/ignored\u0000.json')
+  assert.equal(pathInputsOf(tree).vault.props['aria-invalid'], true)
+  assert.equal(pathInputsOf(tree).vault.props.className, 'dsh-filterer-path-input dsh-filterer-path-invalid')
+  assert.equal(pathInputsOf(tree).vault.props['aria-describedby'], 'test-id-vault-help test-id-vault-error')
+  const inlineError = find(pathWrapperOf(tree, 'vaultPath'), node => node.type === 'p' && node.props?.role === 'alert')
+  assert.ok(inlineError)
+  assert.equal(inlineError.props.id, 'test-id-vault-error')
+  assert.equal(inlineError.props.className, 'dsh-filterer-field-error')
+  assert.equal(textOf(inlineError), 'Enter a valid value')
+  let escapePrevented = false
+  pathInputsOf(tree).vault.props.onKeyDown({ key: 'Escape', preventDefault() { escapePrevented = true } })
+  tree = h.renderCard()
+  assert.equal(escapePrevented, true)
+  assert.equal(pathInputsOf(tree).vault.props.value, '/vault-enter.json')
+  assert.equal(pathInputsOf(tree).vault.props['aria-invalid'], undefined)
+  assert.equal(pathInputsOf(tree).vault.props.className, 'dsh-filterer-path-input')
+  assert.equal(pathInputsOf(tree).vault.props['aria-describedby'], 'test-id-vault-help')
+  assert.ok(!textOf(pathWrapperOf(tree, 'vaultPath')).includes('Enter a valid value'))
+
+  // Focusing an invalid field clears its error; a valid edit saves on blur.
+  pathInputsOf(tree).vault.props.onChange({ target: { value: '/tmp/ignored\u0000.json' } })
+  tree = h.renderCard()
+  pathInputsOf(tree).vault.props.onBlur()
+  tree = h.renderCard()
+  assert.equal(pathInputsOf(tree).vault.props['aria-invalid'], true)
+  pathInputsOf(tree).vault.props.onFocus()
+  tree = h.renderCard()
+  assert.equal(pathInputsOf(tree).vault.props['aria-invalid'], undefined)
+  assert.equal(pathInputsOf(tree).vault.props.className, 'dsh-filterer-path-input')
+  pathInputsOf(tree).vault.props.onChange({ target: { value: '/vault-final.json' } })
+  tree = h.renderCard()
+  pathInputsOf(tree).vault.props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['vaultPath', '/vault-final.json'])
+
+  // While a path write crosses the wire both path inputs are disabled.
+  let resolveSet
+  h.form.set = (key, value) => {
+    h.calls.push([key, value])
+    return new Promise((resolve) => { resolveSet = resolve })
+  }
+  pathInputsOf(tree).state.props.onChange({ target: { value: '/state.json' } })
+  tree = h.renderCard()
+  pathInputsOf(tree).state.props.onBlur()
+  tree = h.renderCard()
+  assert.equal(pathInputsOf(tree).vault.props.disabled, true)
+  assert.equal(pathInputsOf(tree).state.props.disabled, true)
+  assert.equal(pathInputsOf(tree).state.props.className, 'dsh-filterer-path-input dsh-filterer-path-disabled')
+  resolveSet(true)
+  await flush()
+  same(h.calls.at(-1), ['statePath', '/state.json'])
+  tree = h.renderCard()
+  assert.equal(pathInputsOf(tree).vault.props.disabled, false)
+  assert.equal(pathInputsOf(tree).state.props.disabled, false)
+  assert.equal(pathInputsOf(tree).state.props.value, '/state.json')
+
+  // An accepted empty draft unsets the field (restores the default) and the
+  // input falls back to the accepted empty value.
+  const beforeUnset = h.mutations.length
+  pathInputsOf(tree).vault.props.onChange({ target: { value: '   ' } })
+  tree = h.renderCard()
+  pathInputsOf(tree).vault.props.onBlur()
+  await flush()
+  assert.equal(h.mutations.length, beforeUnset + 1)
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['vaultPath'] }], 3])
+  assert.equal(pathInputsOf(h.renderCard()).vault.props.value, '')
+})
+
+test('removed label and marker fields are not rendered', () => {
+  const h = mountClient()
+  const tree = h.renderCard()
+  const inputIds = collect(tree, node => node.type === h.primitives.Input).map(node => node.props.id)
+  assert.equal(inputIds.includes('test-id-word-label'), false)
+  assert.equal(inputIds.includes('test-id-token-marker'), false)
+  const inputs = collect(tree, node => node.type === h.primitives.Input)
+  assert.equal(inputs.some(node => typeof node.props['aria-label'] === 'string' && node.props['aria-label'].startsWith('Placeholder label ')), false)
+})
+
+test('path rows reject control characters, clear errors on focus and lock while saving', async () => {
+  const h = mountClient({ value: { ...DEFAULT_VALUE, statePath: '/state.json' } })
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  const inputOf = (tree, id) => find(tree, node => node.type === h.primitives.Input && node.props.id === id)
+  let tree = h.renderCard()
+  assert.equal(inputOf(tree, 'test-id-state').props.value, '/state.json')
+
+  // Control characters never reach the host: inline error, aria-invalid and red border.
+  const before = h.calls.length
+  inputOf(tree, 'test-id-vault').props.onChange({ target: { value: '/bad\u0001path' } })
+  tree = h.renderCard()
+  inputOf(tree, 'test-id-vault').props.onBlur()
+  tree = h.renderCard()
+  assert.equal(h.calls.length, before)
+  assert.equal(h.mutations.length, 0)
+  assert.equal(inputOf(tree, 'test-id-vault').props['aria-invalid'], true)
+  assert.equal(inputOf(tree, 'test-id-vault').props.className, 'dsh-filterer-path-input dsh-filterer-path-invalid')
+  const error = find(tree, node => node.props?.id === 'test-id-vault-error')
+  assert.ok(error)
+  assert.equal(error.props.role, 'alert')
+  assert.equal(error.props.className, 'dsh-filterer-field-error')
+  assert.equal(textOf(error), 'Enter a valid value')
+  assert.equal(inputOf(tree, 'test-id-vault').props.value, '/bad\u0001path')
+
+  // Focus clears the error and class; Escape restores the saved value.
+  inputOf(tree, 'test-id-vault').props.onFocus()
+  tree = h.renderCard()
+  assert.equal(inputOf(tree, 'test-id-vault').props['aria-invalid'], undefined)
+  assert.equal(inputOf(tree, 'test-id-vault').props.className, 'dsh-filterer-path-input')
+  assert.equal(find(tree, node => node.props?.id === 'test-id-vault-error'), undefined)
+  inputOf(tree, 'test-id-vault').props.onKeyDown({ key: 'Escape', preventDefault() {} })
+  tree = h.renderCard()
+  assert.equal(inputOf(tree, 'test-id-vault').props.value, '')
+
+  // While a write is in flight the path inputs are disabled; the accepted draft stays.
+  let resolveSet
+  h.form.set = (key, value) => {
+    h.calls.push([key, value])
+    return new Promise(resolve => { resolveSet = resolve })
+  }
+  inputOf(tree, 'test-id-vault').props.onChange({ target: { value: '/vault.json' } })
+  tree = h.renderCard()
+  inputOf(tree, 'test-id-vault').props.onBlur()
+  tree = h.renderCard()
+  assert.equal(inputOf(tree, 'test-id-vault').props.disabled, true)
+  assert.equal(inputOf(tree, 'test-id-state').props.disabled, true)
+  assert.ok(inputOf(tree, 'test-id-vault').props.className.includes('dsh-filterer-path-disabled'))
+  resolveSet(true)
+  await flush()
+  tree = h.renderCard()
+  assert.equal(inputOf(tree, 'test-id-vault').props.disabled, false)
+  assert.equal(inputOf(tree, 'test-id-vault').props.value, '/vault.json')
+  same(h.calls.at(-1), ['vaultPath', '/vault.json'])
+
+  // Emptying a path prefers the form's unset operation when available.
+  h.form.unset = async (key) => {
+    h.calls.push(['unset', key])
+    return true
+  }
+  inputOf(tree, 'test-id-state').props.onChange({ target: { value: '  ' } })
+  tree = h.renderCard()
+  inputOf(tree, 'test-id-state').props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['unset', 'statePath'])
+  assert.equal(h.mutations.length, 0)
+  tree = h.renderCard()
+  assert.equal(inputOf(tree, 'test-id-state').props.value, '')
+  assert.equal(inputOf(tree, 'test-id-state').props.disabled, false)
+})
+
+test('structured rule editor saves rules, validates fields and clears previews', async () => {
+  const h = mountClient({ value: { ...DEFAULT_VALUE, rules: [], exampleRule: false }, revision: 4 })
+  let tree = h.renderCard()
+  const exampleRow = find(tree, node => node.props?.['data-rule-id'] === 'example-placeholder')
+  assert.ok(exampleRow)
+  assert.equal(exampleRow.props['data-rule-example'], '1')
+  assert.ok(textOf(exampleRow).includes('Rule id: example-placeholder'))
+  assert.ok(textOf(exampleRow).includes('Built-in example rule. It only matches the synthetic EXAMPLE_SECRET_<alphanumerics> placeholder; its fields are read-only.'))
+  const exampleToggle = find(exampleRow, node => node.type === h.primitives.Switch)
+  assert.ok(exampleToggle)
+  assert.equal(exampleToggle.props.label, 'Enabled example-placeholder')
+  assert.equal(exampleToggle.props.checked, false)
+  assert.equal(exampleToggle.props.disabled, false)
+  const exampleInputs = collect(exampleRow, node => node.type === h.primitives.Input)
+  assert.ok(exampleInputs.length > 0)
+  assert.ok(exampleInputs.every(node => node.props.disabled === true))
+
+  const add = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Add rule')
+  assert.ok(add)
+  add.props.onClick()
+  tree = h.renderCard()
+  // The dirty notice is rendered once, as the rule editor's status line.
+  assert.equal(textOf(tree).split('Unsaved changes.').length - 1, 1, 'unsaved notice appears exactly once')
+  const customRow = find(tree, node => typeof node.props?.['data-rule-id'] === 'string' && node.props['data-rule-id'] !== 'example-placeholder')
+  assert.ok(customRow)
+  const ruleId = customRow.props['data-rule-id']
+  assert.match(ruleId, /^rule-/)
+  assert.equal(customRow.props['data-rule-example'], undefined)
+  const actionButtons = collect(customRow, node => node.type === h.primitives.Button && typeof node.props['data-rule-action'] === 'string')
+  assert.equal(actionButtons.map(node => node.props['data-rule-action']).join(','), 'up,down,remove')
+  assert.equal(actionButtons[0].props.title, 'Move rule up')
+  assert.equal(actionButtons[0].props['aria-label'], `Move rule up ${ruleId}`)
+  assert.equal(actionButtons[0].props.disabled, true)
+  assert.equal(actionButtons[1].props.title, 'Move rule down')
+  assert.equal(actionButtons[1].props['aria-label'], `Move rule down ${ruleId}`)
+  assert.equal(actionButtons[1].props.disabled, true)
+  assert.equal(actionButtons[2].props.title, 'Remove rule')
+  assert.equal(actionButtons[2].props['aria-label'], `Remove rule ${ruleId}`)
+  assert.equal(actionButtons[2].props.disabled, false)
+  const input = (label, value) => find(tree, node => node.type === h.primitives.Input
+    && node.props['aria-label'] === label && (value === undefined || node.props.value === value))
+
+  const pattern = input(`Match ${ruleId}`, '')
+  assert.ok(pattern)
+  assert.equal(pattern.props.placeholder, 'e.g. EMP-\\d{6}')
+  pattern.props.onChange({ target: { value: 'EMP-\\d{6}' } })
+  tree = h.renderCard()
+  const name = input(`Name (optional) ${ruleId}`, '')
+  assert.ok(name)
+  name.props.onChange({ target: { value: 'employee-id' } })
+  tree = h.renderCard()
+  const excludeFirst = input(`Exclude ${ruleId} 1`, '')
+  assert.ok(excludeFirst)
+  assert.equal(excludeFirst.props.placeholder, 'e.g. PUBLIC')
+  excludeFirst.props.onChange({ target: { value: 'PUBLIC' } })
+  tree = h.renderCard()
+  const addExclude = find(tree, node => node.type === h.primitives.Button && node.props['aria-label'] === `Add exclude ${ruleId}`)
+  assert.ok(addExclude)
+  addExclude.props.onClick()
+  tree = h.renderCard()
+  const excludeSecond = input(`Exclude ${ruleId} 2`, '')
+  assert.ok(excludeSecond)
+  excludeSecond.props.onChange({ target: { value: 'INTERNAL' } })
+  tree = h.renderCard()
+  const excludeInputs = collect(customRowOf(tree, ruleId), node => node.type === h.primitives.Input && typeof node.props['aria-label'] === 'string' && node.props['aria-label'].startsWith(`Exclude ${ruleId}`))
+  assert.equal(JSON.stringify(excludeInputs.map(node => node.props.value)), JSON.stringify(['PUBLIC', 'INTERNAL']))
+
+  const run = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Run')
+  assert.ok(run)
+  run.props.onClick()
+  tree = h.renderCard()
+  const codeBlocks = collect(tree, node => node.type === h.primitives.CodeBlock)
+  assert.equal(codeBlocks.length, 1)
+  assert.equal(codeBlocks[0].props.copyLabel, 'Copy')
+  assert.equal(codeBlocks[0].props.copiedLabel, 'Copied')
+  assert.match(codeBlocks[0].props.code, /^[\uE000-\uE03F]{2}\n/)
+  assert.doesNotMatch(codeBlocks[0].props.code, /EMP-123456/)
+  assert.match(codeBlocks[0].props.code, /EXAMPLE_[\uE000-\uE03F]{2}_ABCD1234$/)
+  assert.ok(textOf(tree).includes('hits: 2'))
+  assert.match(textOf(tree), /rule: employee-id → [\uE000-\uE03F]{2} · EMP-123456/)
+  assert.match(textOf(tree), /rule: literal-1 → [\uE000-\uE03F]{2} · SECRET/)
+
+  const save = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save rules')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+  save.props.onClick()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(h.mutations.length, 1)
+  const [ops, revision] = h.mutations[0]
+  assert.equal(revision, 4)
+  same(ops, [
+    { op: 'set', path: ['exampleRule'], value: false },
+    {
+      op: 'set',
+      path: ['rules'],
+      value: [{ id: ruleId, enabled: true, pattern: 'EMP-\\d{6}', name: 'employee-id', flags: 'g', exclude: ['PUBLIC', 'INTERNAL'] }],
+    },
+  ])
+  tree = h.renderCard()
+  assert.ok(textOf(tree).includes('Saved.'))
+  assert.equal(find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save rules').props.disabled, true)
+
+  const patternAgain = input(`Match ${ruleId}`, 'EMP-\\d{6}')
+  assert.ok(patternAgain)
+  patternAgain.props.onChange({ target: { value: '(' } })
+  tree = h.renderCard()
+  const saveAgain = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save rules')
+  assert.ok(saveAgain)
+  saveAgain.props.onClick()
+  await Promise.resolve()
+  tree = h.renderCard()
+  assert.equal(h.mutations.length, 1)
+  const error = find(tree, node => node.props?.['data-rule-error'] === `${ruleId}:pattern`)
+  assert.ok(error)
+  assert.equal(error.props.role, 'alert')
+  assert.match(textOf(error), /valid non-empty JavaScript regular expression/)
+  assert.ok(textOf(tree).includes('Save failed. Check the rule fields and try again.'))
+  const invalidPattern = input(`Match ${ruleId}`, '(')
+  assert.ok(invalidPattern)
+  assert.equal(invalidPattern.props['aria-invalid'], true)
+
+  invalidPattern.props.onChange({ target: { value: 'EMP-\\d{6}' } })
+  tree = h.renderCard()
+  h.state.mutateResult = false
+  const saveRefused = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save rules')
+  assert.ok(saveRefused)
+  saveRefused.props.onClick()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(h.mutations.length, 2)
+  tree = h.renderCard()
+  assert.ok(textOf(tree).includes('Save failed. Check the rule fields and try again.'))
+})
+
+function customRowOf(tree, ruleId) {
+  return find(tree, node => node.props?.['data-rule-id'] === ruleId)
+}
+
+test('rule rows reorder, remove and discard with a two-step confirmation', () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      rules: [
+        { id: 'first', enabled: true, pattern: 'A', flags: 'g' },
+        { id: 'second', enabled: true, pattern: 'B', flags: 'g' },
+      ],
+    },
+  })
+  const rowIds = (tree) => collect(tree, node => typeof node.props?.['data-rule-id'] === 'string' && node.props['data-rule-id'] !== 'example-placeholder')
+    .map(node => node.props['data-rule-id'])
+  let tree = h.renderCard()
+  assert.equal(rowIds(tree).join(','), 'first,second')
+  const moveDown = find(customRowOf(tree, 'first'), node => node.props?.['data-rule-action'] === 'down')
+  assert.ok(moveDown)
+  assert.equal(moveDown.props.disabled, false)
+  moveDown.props.onClick()
+  tree = h.renderCard()
+  assert.equal(rowIds(tree).join(','), 'second,first')
+  const remove = find(customRowOf(tree, 'second'), node => node.props?.['data-rule-action'] === 'remove')
+  assert.ok(remove)
+  remove.props.onClick()
+  tree = h.renderCard()
+  assert.equal(rowIds(tree).join(','), 'first')
+  const discard = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Discard changes')
+  assert.ok(discard)
+  assert.equal(discard.props.disabled, false)
+  discard.props.onClick()
+  tree = h.renderCard()
+  const armed = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Click again to discard')
+  assert.ok(armed)
+  assert.equal(armed.props['data-armed'], '1')
+  armed.props.onClick()
+  tree = h.renderCard()
+  assert.equal(rowIds(tree).join(','), 'first,second')
+  const discardAgain = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Discard changes')
+  assert.ok(discardAgain)
+  assert.equal(discardAgain.props.disabled, true)
+})
+
+test('preview runs draft rules from InlineEditor and clears when the sample changes', () => {
+  const h = mountClient({ value: { ...DEFAULT_VALUE, sensitiveWords: [], rules: [], exampleRule: true }, revision: 5 })
+  let tree = h.renderCard()
+  const exampleRow = find(tree, node => node.props?.['data-rule-id'] === 'example-placeholder')
+  const toggle = find(exampleRow, node => node.type === h.primitives.Switch)
+  assert.equal(toggle.props.checked, true)
+  const editor = find(tree, node => node.type === h.primitives.InlineEditor)
+  assert.ok(editor)
+  assert.equal(editor.props.label, 'Sample text')
+  assert.ok(editor.props.value.includes('EXAMPLE_SECRET_ABCD1234'))
+  editor.props.onChange('EXAMPLE_SECRET_sadsa\nEXAMPLE_SECRET_1321321')
+  tree = h.renderCard()
+  const edited = find(tree, node => node.type === h.primitives.InlineEditor)
+  assert.equal(edited.props.value, 'EXAMPLE_SECRET_sadsa\nEXAMPLE_SECRET_1321321')
+  edited.props.onSave()
+  tree = h.renderCard()
+  const codeBlocks = collect(tree, node => node.type === h.primitives.CodeBlock)
+  assert.equal(codeBlocks.length, 1)
+  assert.match(codeBlocks[0].props.code, /^[\uE000-\uE03F]{2}\n[\uE000-\uE03F]{2}$/)
+  assert.ok(textOf(tree).includes('hits: 2'))
+  const hitLines = collect(tree, node => typeof node.props?.['data-preview-hit'] === 'number').map(textOf)
+  assert.equal(hitLines.length, 2)
+  assert.match(hitLines[0], /^rule: example-placeholder → [\uE000-\uE03F]{2} · EXAMPLE_SECRET_sadsa$/)
+  assert.match(hitLines[1], /^rule: example-placeholder → [\uE000-\uE03F]{2} · EXAMPLE_SECRET_1321321$/)
+  const editorAfter = find(tree, node => node.type === h.primitives.InlineEditor)
+  editorAfter.props.onChange('nothing here')
+  tree = h.renderCard()
+  assert.equal(find(tree, node => node.type === h.primitives.CodeBlock), undefined)
+  assert.ok(!textOf(tree).includes('hits: 2'))
+})
+
+test('preview shows simulated random PUA IDs for words and rules', () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      sensitiveWords: ['张三', 'SECRET'],
+      rules: [{ id: 'emp', enabled: true, pattern: 'EMP-\\d{6}', flags: 'g' }],
+      exampleRule: false,
+    },
+  })
+  let tree = h.renderCard()
+  const editor = find(tree, node => node.type === h.primitives.InlineEditor)
+  editor.props.onChange('张三 SECRET EMP-123456 张三')
+  tree = h.renderCard()
+  find(tree, node => node.type === h.primitives.InlineEditor).props.onSave()
+  tree = h.renderCard()
+  const code = find(tree, node => node.type === h.primitives.CodeBlock)
+  assert.match(code.props.code, /^[\uE000-\uE03F]{2} [\uE000-\uE03F]{2} [\uE000-\uE03F]{2} [\uE000-\uE03F]{2}$/)
+  const tokens = code.props.code.split(' ')
+  assert.equal(tokens[0], tokens[3])
+  assert.notEqual(tokens[0], tokens[1])
+  assert.notEqual(tokens[1], tokens[2])
+  assert.ok(textOf(tree).includes('Version sent to the model'))
+  assert.ok(textOf(tree).includes('The IDs above are temporary random PUA strings; real requests use the current session table. Private-use characters may render as boxes or blanks in some fonts.'))
+  const hitLines = collect(tree, node => typeof node.props?.['data-preview-hit'] === 'number').map(textOf)
+  assert.equal(hitLines.length, 4)
+  assert.match(hitLines[0], /^rule: literal-1 → [\uE000-\uE03F]{2} · 张三$/)
+  assert.match(hitLines[1], /^rule: literal-2 → [\uE000-\uE03F]{2} · SECRET$/)
+  assert.match(hitLines[2], /^rule: emp → [\uE000-\uE03F]{2} · EMP-123456$/)
+  assert.match(hitLines[3], /^rule: literal-1 → [\uE000-\uE03F]{2} · 张三$/)
+})
+
+test('preview splits a multi-line match into per-line PUA IDs like the engine', () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      sensitiveWords: [],
+      rules: [{ id: 'block', enabled: true, pattern: 'A\\nB', flags: 'g' }],
+      exampleRule: false,
+    },
+  })
+  let tree = h.renderCard()
+  find(tree, node => node.type === h.primitives.InlineEditor).props.onChange('A\nB')
+  tree = h.renderCard()
+  find(tree, node => node.type === h.primitives.InlineEditor).props.onSave()
+  tree = h.renderCard()
+  const code = find(tree, node => node.type === h.primitives.CodeBlock)
+  assert.match(code.props.code, /^[\uE000-\uE03F]{2}\n[\uE000-\uE03F]{2}$/)
+})
