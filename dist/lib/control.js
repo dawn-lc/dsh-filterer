@@ -122,12 +122,12 @@ function registerFilterCommand(ctx, store, globalEnabled) {
     });
   });
 }
-function registerGuidance(ctx) {
+function registerGuidance(ctx, isEnabled = () => true) {
   ctx.inject(["systemPrompt"], (scope) => {
     scope.systemPrompt.section({
       name: "dsh-filterer:opaque-ids",
       order: scope.systemPrompt.getSectionOrder("PLAN_POLICY"),
-      text: () => guidanceText()
+      text: (context) => isEnabled(context?.session?.id) ? guidanceText() : ""
     });
   });
 }

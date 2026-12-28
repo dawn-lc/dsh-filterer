@@ -78,8 +78,16 @@ export function apply(ctx: any, rawConfig?: unknown): void {
       fallbackSessionId,
     }).enabled
   }
+  const guidanceEnabledFor = (sessionId?: string): boolean => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return false
+    const config = refreshConfig()
+    return store.resolve(sessionId, {
+      globalEnabled: config.enabled,
+      resolveWorkspace,
+    }).enabled
+  }
 
   ctx.effect(() => installLlmTransportProxy(ctx, () => engine, shouldFilter, sessionKeyOf), 'dsh-filterer: model transport proxy')
   if (currentConfig.registerCommand) registerFilterCommand(ctx, store, () => refreshConfig().enabled)
-  if (currentConfig.addGuidance) registerGuidance(ctx)
+  if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor)
 }

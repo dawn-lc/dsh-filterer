@@ -186,12 +186,16 @@ export function registerFilterCommand(ctx: ControlContext, store: ToggleStore, g
  * service is available. This text is static and never contains real tokens.
  * @param ctx - plugin context.
  */
-export function registerGuidance(ctx: ControlContext): void {
+export function registerGuidance(
+  ctx: ControlContext,
+  isEnabled: (sessionId?: string) => boolean = () => true,
+): void {
   ctx.inject(['systemPrompt'], (scope: any) => {
     scope.systemPrompt.section({
       name: 'dsh-filterer:opaque-ids',
       order: scope.systemPrompt.getSectionOrder('PLAN_POLICY'),
-      text: () => guidanceText(),
+      text: (context?: { session?: { id?: string } }) =>
+        isEnabled(context?.session?.id) ? guidanceText() : '',
     })
   })
 }

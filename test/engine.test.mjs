@@ -64,6 +64,17 @@ test('literal words get stable random PUA IDs and restore exactly', (t) => {
   assert.equal(tables.size, 2)
 })
 
+test('adjacent identifiers and surrounding text restore without ambiguity', (t) => {
+  const { engine } = makeEngine(t, { sensitiveWords: ['Alice', 'Bob'] })
+  const original = 'xAliceBob! Alice,Bob'
+  const result = engine.redact(original)
+  const puaChars = [...result.text].filter(char => char >= '\uE000' && char <= '\uE03F')
+  assert.equal(puaChars.length, 4)
+  assert.ok(result.text.startsWith('x'))
+  assert.ok(result.text.includes('! '))
+  assert.equal(engine.restore(result.text), original)
+})
+
 test('literal matching honors case sensitivity and preserves each matched spelling', (t) => {
   const insensitive = makeEngine(t, { sensitiveWords: ['Alice'], caseSensitive: false }).engine
   const result = insensitive.redact('alice and ALICE and Alice')
@@ -240,6 +251,8 @@ test('table overflow uses the reserved PUA escape and stays parseable', (t) => {
   const overflowId = sessionTable.getToken('v-overflow')
   assert.equal(overflowId.startsWith(PUA_ESCAPE), true)
   assert.equal(store.restore(`before ${overflowId} after`, 's'), 'before v-overflow after')
+  const baseId = sessionTable.getToken('v-0')
+  assert.equal(store.restore(`${baseId}${overflowId}`, 's'), 'v-0v-overflow')
 })
 
 test('ID length scales with the configured sensitive item count', () => {

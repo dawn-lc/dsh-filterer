@@ -313,6 +313,21 @@ test('guidanceText describes PUA-only identifiers', () => {
   assert.match(text, /adjacent identifiers and surrounding whitespace/)
 })
 
+test('guidance is injected only for sessions where filtering is enabled', (t) => {
+  const { llm } = createFakeLlm()
+  const { ctx, cleanups, commands, sections } = createNetworkContext(llm)
+  t.after(() => { for (const dispose of cleanups.reverse()) dispose() })
+  apply(ctx, networkConfig({ enabled: false }))
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].text(), '')
+  assert.equal(sections[0].text({ session: { id: 's1' } }), '')
+
+  const enabled = commands[0].handler({ agent: { id: 's1', session: { id: 's1' } }, rawInput: 'on' })
+  assert.equal(enabled.kind, 'success')
+  assert.equal(sections[0].text({ session: { id: 's1' } }), guidanceText())
+  assert.equal(sections[0].text({ session: { id: 's2' } }), '')
+})
+
 test('restoreStream restores split tool-call argument tokens with JSON escaping', async () => {
   const { engine } = makeEngine({ sensitiveWords: ['SECRET', 'fixture.txt', 'dsh-filterer', 'test-live'] })
   const originalPath = 'C:\\code\\dsh-filterer\\test-live\\fixture.txt'
@@ -539,7 +554,7 @@ test('LLM transport proxy redacts provider requests and restores streamed respon
   assert.equal(commands.length, 1)
   assert.equal(commands[0].name, 'filter')
   assert.equal(sections.length, 1)
-  assert.equal(sections[0].text(), guidanceText())
+  assert.equal(sections[0].text({ session: { id: 's1' } }), guidanceText())
   assert.notEqual(adapters.get('p').adapter, adapter)
 
   const options = {
