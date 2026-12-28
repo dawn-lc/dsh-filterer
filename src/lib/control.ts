@@ -7,10 +7,12 @@ const USAGE = 'Usage: /filter [status | on | off | session on|off|reset | worksp
 export function guidanceText(): string {
   return [
     'Some values may appear as opaque identifiers made only of Unicode private-use characters',
-    '(mostly code points U+E000–U+E03F, with an optional leading U+E06C escape).',
-    'These identifiers stand for protected values.',
-    'Reuse them verbatim in tool arguments and file paths when needed;',
-    'do not decode, shorten, reformat or invent them. If a value is not shown as an identifier, use it as provided.',
+    '(mostly U+E000–U+E03F, with one or more leading U+E06C escapes).',
+    'They are random placeholders for protected values and carry no semantic meaning; copy them exactly as shown.',
+    'Do not decode, translate, normalize, split, merge, reorder, shorten, escape them as \\uXXXX or HTML entities,',
+    'or substitute similar-looking symbols. Some fonts render them as boxes or blanks; keep the underlying characters unchanged.',
+    'Preserve them verbatim in tool arguments, JSON strings, file paths and commands, including adjacent identifiers and surrounding whitespace.',
+    'If a value is not shown as an identifier, use it as provided.',
   ].join(' ')
 }
 

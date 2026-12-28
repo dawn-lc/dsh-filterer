@@ -307,6 +307,10 @@ test('guidanceText describes PUA-only identifiers', () => {
   assert.match(text, /Unicode private-use characters/)
   assert.ok(text.includes('U+E000'))
   assert.ok(text.includes('U+E06C'))
+  assert.match(text, /copy them exactly as shown/)
+  assert.ok(text.includes('escape them as \\uXXXX or HTML entities'))
+  assert.match(text, /boxes or blanks/)
+  assert.match(text, /adjacent identifiers and surrounding whitespace/)
 })
 
 test('restoreStream restores split tool-call argument tokens with JSON escaping', async () => {

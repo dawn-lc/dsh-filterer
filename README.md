@@ -85,7 +85,7 @@ DeepSeek V4.1 / V3 分词实测：1 个低成本 PUA 字符 2 tokens，2 个字�
 ## 安装
 
 1. 从 npm 安装：在 DSH 中通过 **插件 → 添加插件** 输入 `dsh-filterer`；或使用插件管理器的 `install_bundle`，目标为 `dsh-filterer`。也可以选择本目录作为本地插件，或把本目录的绝对路径传给 `install_bundle`。
-2. 确认插件行 `dsh-filterer` 已启用。插件包含主机端与 Web 客户端：配置卡片显示在 **插件 → dsh-filterer → 配置**，同时也出现在 **设置 → 敏感内容过滤**。它还会在系统提示中加入一段说明，告诉模型原样复用不透明的纯 PUA 字符 ID（可用 `addGuidance: false` 关闭）。
+2. 确认插件行 `dsh-filterer` 已启用。插件包含主机端与 Web 客户端：配置卡片显示在 **插件 → dsh-filterer → 配置**，同时也出现在 **设置 → 敏感内容过滤**。它还会在系统提示中加入一段说明：这些纯 PUA 字符 ID 是随机的受保护值占位符，没有语义，必须逐字符原样复制；不要解码、翻译、规范化、拆分、合并、重排、缩短、转义成 `\uXXXX`/HTML 实体或替换成相似符号，部分字体显示为方框或空白时也要保留底层字符（可用 `addGuidance: false` 关闭）。
 3. 插件安装后全局开关默认关闭；在目标会话输入 `/filter workspace on` 或 `/filter on` 开启。
 
 ## 配置界面
