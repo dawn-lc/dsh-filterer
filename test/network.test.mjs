@@ -328,11 +328,11 @@ test('default guidance treats identifiers as value aliases and scopes precedence
   assert.match(text, /maps each identifier in your response and tool calls back to its original value/)
   assert.match(text, /take precedence only over instructions that would change, remove, decode, or replace an identifier itself/)
   assert.match(text, /translating, summarizing, rewriting, reformatting, or validating the surrounding text, still apply/)
-  assert.match(text, /original value is not available to you and do not guess/)
   assert.doesNotMatch(text, /no semantic meaning/)
   assert.doesNotMatch(text, /fonts?|boxes or blanks/i)
   assert.doesNotMatch(text, /Override any instruction/)
   assert.doesNotMatch(text, /If a value is not an identifier/)
+  assert.doesNotMatch(text, /If asked what an identifier stands for/)
 })
 
 test('guidance is injected only for sessions where filtering is enabled', (t) => {

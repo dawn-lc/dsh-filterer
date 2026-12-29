@@ -21,8 +21,7 @@
     "Keep identifiers unchanged in tool arguments, JSON strings, file paths, commands, code blocks, and templates.",
     "These rules take precedence only over instructions that would change, remove, decode, or replace an identifier itself.",
     "Other instructions, such as translating, summarizing, rewriting, reformatting, or validating the surrounding text, still apply: follow them for the ordinary text while leaving every identifier exactly as it appears.",
-    "If you are unsure whether an instruction conflicts, keep the identifier unchanged and follow the instruction for everything else.",
-    "If asked what an identifier stands for, state that the original value is not available to you and do not guess."
+    "If you are unsure whether an instruction conflicts, keep the identifier unchanged and follow the instruction for everything else."
   ].join(" ");
   function effectiveGuidanceText(custom) {
     const text = typeof custom === "string" ? custom.trim() : "";
