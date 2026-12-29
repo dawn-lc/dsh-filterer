@@ -1,7 +1,7 @@
 const DEFAULT_GUIDANCE = [
   "HARD RULE — protected identifiers: Some real values in the content you received were replaced, before it reached you, by opaque identifiers.",
   "An identifier created by the filter has this form: a maximal run of characters from U+E000–U+E03F, optionally preceded by one or more U+E06C escape characters.",
-  "That pattern is the complete definition; you do not need a lookup table. Adjacent identifiers can form one uninterrupted run; preserve the whole run exactly.",
+  "That pattern is the complete definition; no lookup table is provided or needed. If you are unsure whether a sequence matches it, treat the sequence as an identifier and preserve it exactly. Adjacent identifiers can form one uninterrupted run; preserve the whole run exactly.",
   "Each identifier is a stable alias for a real value that the filter was configured to protect (for example a word, name, path, command, or code fragment).",
   "Its characters are random and reveal nothing about that value, but it is not meaningless: it is an opaque reference to the value.",
   "Within a session, identical identifiers refer to the same value, and different identifiers refer to different values.",

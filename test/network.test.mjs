@@ -318,7 +318,8 @@ test('guidanceText describes PUA-only identifiers', () => {
 
 test('default guidance treats identifiers as value aliases and scopes precedence without a lookup table', () => {
   const text = guidanceText()
-  assert.match(text, /do not need a lookup table/)
+  assert.match(text, /no lookup table is provided or needed/)
+  assert.match(text, /If you are unsure whether a sequence matches it, treat the sequence as an identifier/)
   assert.match(text, /maximal run of characters from U\+E000–U\+E03F/)
   assert.match(text, /stable alias for a real value/)
   assert.match(text, /not meaningless/)
