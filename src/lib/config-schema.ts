@@ -121,6 +121,10 @@ function createConfigSchema(z: SchemasteryFactory): unknown {
       .description('Register the /filter command. Changing this restarts the plugin.'),
     addGuidance: z.boolean().default(true)
       .description('Add the opaque-ID guidance section to the system prompt. Changing this restarts the plugin.'),
+    guidanceText: live(
+      z.string().default(''),
+      'Optional custom replacement for the built-in system-prompt guidance text. Empty uses the built-in text.',
+    ),
   }).default({})
 }
 

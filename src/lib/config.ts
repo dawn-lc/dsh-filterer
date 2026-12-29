@@ -31,6 +31,8 @@ export interface Config {
   statePath: string | undefined
   registerCommand: boolean
   addGuidance: boolean
+  /** Optional custom replacement for the built-in system-prompt guidance. */
+  guidanceText: string
 }
 
 /** All user-facing configuration fields, in schema/form order. */
@@ -45,6 +47,7 @@ export const CONFIG_KEYS = [
   'statePath',
   'registerCommand',
   'addGuidance',
+  'guidanceText',
 ] as const
 
 export type ConfigKey = typeof CONFIG_KEYS[number]
@@ -143,6 +146,13 @@ function normalizeStatePath(value: unknown): string | undefined {
   return value
 }
 
+/** Validate optional custom system-prompt guidance text. */
+function normalizeGuidanceText(value: unknown): string {
+  if (value === undefined) return ''
+  if (typeof value !== 'string') fail('guidanceText must be a string')
+  return value.trim()
+}
+
 /**
  * Validate the user-facing plugin configuration and fill in defaults.
  * @param raw - configuration from the Loader row, or undefined.
@@ -168,6 +178,7 @@ export function normalizeConfig(raw?: unknown): Config {
     statePath: normalizeStatePath(input.statePath),
     registerCommand: readBoolean(input, 'registerCommand', true),
     addGuidance: readBoolean(input, 'addGuidance', true),
+    guidanceText: normalizeGuidanceText(input.guidanceText),
   }
 }
 

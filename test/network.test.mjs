@@ -333,6 +333,33 @@ test('guidance is injected only for sessions where filtering is enabled', (t) =>
   assert.equal(sections[0].text({ session: { id: 's2' } }), '')
 })
 
+test('custom guidance text is injected literally and updates without restarting', (t) => {
+  const { llm } = createFakeLlm()
+  const { ctx, cleanups, sections } = createNetworkContext(llm)
+  t.after(() => { for (const dispose of cleanups.reverse()) dispose() })
+  const current = { text: 'Custom {marker} guidance' }
+  apply(ctx, {
+    enabled: { get: () => true },
+    exampleRule: { get: () => false },
+    caseSensitive: { get: () => true },
+    sensitiveWords: { get: () => [] },
+    rules: { get: () => [] },
+    persist: false,
+    vaultPath: undefined,
+    statePath: undefined,
+    registerCommand: false,
+    addGuidance: true,
+    guidanceText: { get: () => current.text },
+  })
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].interpolate, false)
+  assert.equal(sections[0].text({ session: { id: 's1' } }), 'Custom {marker} guidance')
+  current.text = ''
+  assert.equal(sections[0].text({ session: { id: 's1' } }), guidanceText())
+  current.text = '  Another custom prompt  '
+  assert.equal(sections[0].text({ session: { id: 's1' } }), 'Another custom prompt')
+})
+
 test('main, fork and subagent sessions share the root session table', async (t) => {
   const { llm, seen } = createFakeLlm()
   const { ctx, cleanups, sessions } = createNetworkContext(llm)

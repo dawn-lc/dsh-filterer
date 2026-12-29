@@ -335,10 +335,13 @@ test('configuration rejects malformed values and ignores removed label fields', 
   assert.throws(() => normalizeConfig({ rules: [{ pattern: 'x', enabled: 'yes' }] }), /enabled must be a boolean/)
   assert.throws(() => normalizeConfig({ rules: [{ id: 'dup', pattern: 'x' }, { id: 'dup', pattern: 'y' }] }), /unique ids/)
   assert.throws(() => normalizeConfig({ exampleRule: 'yes' }), /exampleRule must be a boolean/)
+  assert.throws(() => normalizeConfig({ guidanceText: 5 }), /guidanceText must be a string/)
   const defaults = normalizeConfig({})
   assert.equal(defaults.enabled, false)
   assert.equal(defaults.exampleRule, false)
   assert.equal(defaults.caseSensitive, true)
+  assert.equal(defaults.guidanceText, '')
+  assert.equal(normalizeConfig({ guidanceText: '  custom prompt  ' }).guidanceText, 'custom prompt')
   assert.equal('wordLabel' in defaults, false)
   assert.equal('tokenMarker' in defaults, false)
   const withOldFields = normalizeConfig({
@@ -364,6 +367,7 @@ test('readConfig unwraps live configuration references', () => {
     statePath: undefined,
     registerCommand: true,
     addGuidance: false,
+    guidanceText: { get: () => '  live prompt  ' },
   })
   assert.equal(config.enabled, true)
   assert.equal(config.exampleRule, true)
@@ -374,6 +378,7 @@ test('readConfig unwraps live configuration references', () => {
   assert.equal(config.rules[0].enabled, true)
   assert.equal(config.vaultPath, undefined)
   assert.equal(config.addGuidance, false)
+  assert.equal(config.guidanceText, 'live prompt')
 })
 
 test('example rules have unique names', () => {

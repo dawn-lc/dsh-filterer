@@ -94,20 +94,21 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
   - `workspace on|off|reset`：设置/清除当前工作区覆盖；
   - `reset`：清除当前会话与当前工作区覆盖。
 - 会话覆盖按 SessionId 跟随会话；工作区覆盖按规范化后的工作目录 path 匹配该工作区的其他会话。
-- 系统提示引导（`dsh-filterer:opaque-ids`）的 `text` provider 使用 `AssembleContext.session.id` 解析该会话的过滤状态：仅当会话覆盖、工作区覆盖或全局默认开启时返回引导文本，否则返回空字符串。DSH 会把空文本视为撤回该章节，因此未开启过滤的会话不会多出这段提示词。
+- 系统提示引导（`dsh-filterer:opaque-ids`）的 `text` provider 使用 `AssembleContext.session.id` 解析该会话的过滤状态：仅当会话覆盖、工作区覆盖或全局默认开启时返回提示词文本，否则返回空字符串。DSH 会把空文本视为撤回该章节，因此未开启过滤的会话不会多出这段提示词。文本优先使用 `guidanceText` 自定义内容，留空时回退内置默认（`src/lib/guidance.ts` 的 `DEFAULT_GUIDANCE`）；章节设置 `interpolate: false`，自定义内容中的 `{{...}}` 会按字面注入，不做变量插值。
 
 ## 6. 配置界面
 
-- Host 端导出原生 `Config` schema（`src/lib/config-schema.ts`），从运行中的 DSH 安装解析 `@deepseek-ai/schemastery`；无法解析时退回最小 Standard Schema。`enabled`、`exampleRule`、`caseSensitive`、`sensitiveWords`、`rules` 声明为 `.volatile()`；其中 `caseSensitive` 默认为 `true`，字面敏感词默认区分大小写。
+- Host 端导出原生 `Config` schema（`src/lib/config-schema.ts`），从运行中的 DSH 安装解析 `@deepseek-ai/schemastery`；无法解析时退回最小 Standard Schema。`enabled`、`exampleRule`、`caseSensitive`、`sensitiveWords`、`rules`、`guidanceText` 声明为 `.volatile()`；其中 `caseSensitive` 默认为 `true`，字面敏感词默认区分大小写，`guidanceText` 默认为空字符串（使用内置提示词）。
 - Web 客户端（`src/client/index.ts`，esbuild 输出为 `dist/client.js`）通过 `ctx.inject(['configForms'])` 取得当前插件行的表单，使用 `configForms.whileServed(['dsh-filterer'], ...)` 在 Host 提供该 namespace 时注册：
   - `plugins.bundle.config`（key `dsh-filterer`）：插件页的配置卡片；
   - `settings.section`（id `dsh-filterer`）：设置页的“敏感内容过滤”入口。
 - 两个入口复用同一个 `ConfigCard` 组件。控件、图标、交互状态与反馈的视觉来自 `@deepseek-ai/dsh-client-ui-primitives/client`（`Switch`、`Button`、`Input`、`InlineEditor`、`CodeBlock`、`Tag` 与图标），通过页面 loader 的 `require` 解析，不打包副本；`SettingsForm`、`SettingsFormModel`、`SettingsValueField` 已从源码与 bundle 中完全移除。primitives 不提供页面/行的组合排版，因此组件内用 `h('style', { key: 'style' }, CSS)` 注入一份作用域化布局 CSS（每个选择器都在 `.dsh-filterer-*` 下，`SettingsPanel` 注入一次、`ConfigCard` 以 `withStyle: false` 复用）：页面容器（`.dsh-filterer-settings` / `.dsh-filterer-config`）宽 100%、最大 960px、内边距 4px 0；`h2` 标题与分组 `h3` 为 16px/600/24px、字距 .01em；说明文字 13px/20px 次级色；分组内 gap 10px，组间 18px 上边距/内边距加 `border-l2` 分隔线；两栏行（`.dsh-filterer-row`）左标签/帮助 + 右控件，gap 24px（≤520px 为 14px）、行内边距 10px 0，标签 14px/400/22px 主色、帮助 12px/18px 三级色；路径行（`.dsh-filterer-path-field`）左标签 + 帮助、右原生 `Input`（`.dsh-filterer-path-input`，宽 320px、最大 55%），错误态红边与 12px/18px 错误文字；字段块/规则列表/预览容器沿用既有排布；规则行内保留改造前的密度（「启用 + 标志输入/含义」同行、「捕获组 + 优先级」同行、排除项输入与添加按钮同行），不定义 `.dsh-filterer-switch`/`-button`/`-input`/`-textarea` 等旧自绘控件选择器，不写 `:hover`/`:focus`/`:disabled`/`::after` 状态或伪元素，颜色/字体一律引用 `--dsw-*`/`--ds-*` 变量，无硬编码颜色或 inline style 对象。
-- 卡片通过 `ConfigForm.getSnapshot()/subscribe()` 读取当前值。常规/存储/引导说明等布尔开关使用 DSH `Switch`，切换后立即通过 `set(field, next)` 写入 Host 的配置编辑器；保存失败或表单只读时显示错误，不伪造成功。
+- 卡片通过 `ConfigForm.getSnapshot()/subscribe()` 读取当前值。常规/引导说明/存储等布尔开关使用 DSH `Switch`，切换后立即通过 `set(field, next)` 写入 Host 的配置编辑器；保存失败或表单只读时显示错误，不伪造成功。
 - 敏感词、映射文件路径、状态文件路径不再经过 `SettingsFormModel` 暂存，也没有手动保存按钮：开关通过 `form.set` 即时写入；敏感词是「每项一个输入框 + 添加/删除」的列表（逐项 trim、忽略空项），停止输入约 700ms 或输入框失焦/按 Enter 时通过 `form.set('sensitiveWords', words)` 写入；被用户层覆盖时显示「已覆盖」标记与「恢复默认」，重置通过 `mutate` 的 `unset` 完成。两个路径字段是紧凑的两栏原生 `Input` 行（左标签 + 帮助，右输入框宽 320px、最大 55%，与开关行共用 24px/14px gap 与 10px 行内边距）：失焦或按 Enter 时写入（首尾 trim；路径留空优先 `form.unset`，否则用 `mutate` 的 `unset` 恢复默认，非空用 `form.set`）；Esc 还原为当前配置快照值并清除错误；路径含控制字符的草稿被拒绝并显示行内错误、`aria-invalid` 与红色边框，聚焦时清除；保存进行中路径输入框禁用。草稿只在接受的快照值与本地输入不冲突时同步；敏感词自动保存期间不禁用输入框。
+- 「系统提示词」分组包含 `addGuidance` 开关与「注入的系统提示词」编辑器。编辑器用 DSH `InlineEditor` 显示当前生效文本（`guidanceText` 或内置 `DEFAULT_GUIDANCE`），`onSave`（Enter）或「保存提示词」按钮调用 `form.set('guidanceText', value)`（value 为 trim 后的自定义文本）；`onCancel`（Esc）还原为已保存的生效文本；「恢复默认」通过 `form.unset`（不可用时退回 `mutate` 的 `unset` 或 `set('guidanceText', '')`）清除自定义；草稿为空或 trim 后等于内置默认时写入 unset，避免把内置默认复制进配置文件。只读/保存中时以只读段落显示当前文本，按钮禁用；被用户层覆盖时显示「已覆盖」标签。编辑器显示默认文本，因此用户可以直接基于内置提示词修改。
 - 规则编辑器使用本地草稿 state，标题栏显示规则数量与「新增规则 / 保存规则 / 撤销修改」，每条规则上方显示 `规则 ID`，行内是「启用」`Switch`、标志 `Input` 与标志含义说明，下方是带标签的字段（匹配、排除、捕获组、优先级、名称）；「排除」是「每项一个正则输入框 + 添加/删除」的列表，空项在保存时忽略。每条规则提供上移/下移/删除 `Button`。唯一的示例规则以只读「示例」行显示在列表顶部，其启用开关对应 `exampleRule`；保存规则时通过 `mutate(ops, revision)` 一起写入 `exampleRule` 与 `rules`（`mutate` 不可用时退回逐个 `set`）。保存前逐字段校验正则/flags、非负整数捕获组、有限优先级与排除正则；配置层再校验规则 ID 唯一与 `enabled` 为布尔值。独立的「预览」卡片模拟实际发往模型的版本：把当前编辑器里的字面敏感词、启用的草稿规则与示例规则按与主机引擎相同的优先级/区间规则选中，替换为临时随机 PUA ID。模拟表使用由条目数决定的 `idLength`、固定种子的临时 PRNG 和与主机相同的 `PuaTokenTable`；同一原文在本次预览中复用同一 ID，多行命中按行拆分，样例中已有的 PUA 序列被保护。预览无法访问当前会话的真实表，界面明确标注 ID 为临时模拟、实际请求使用当前会话表。预览不保存也不写入 vault；样例文本使用 `InlineEditor`（`Enter` 运行预览、`Shift+Enter` 换行、`Esc` 不执行操作，只读/保存中时显示为只读 `CodeBlock`），结果用 `CodeBlock` 展示（带复制按钮），命中列表显示规则名、模拟 ID 与原文。
 - 导入导出：分组顶部的「导出」读取当前编辑器草稿（敏感词、自定义规则、`exampleRule`），校验所有规则后用 `Blob` + `<a download>` 下载 `dsh-filterer-<timestamp>.json`，格式为 `{format:"dsh-filterer",version:1,exportedAt,sensitiveWords,exampleRule,rules}`；规则含 `id`/`enabled`/`pattern`/`name`/`flags`/`group`/`priority`/`exclude`，不包含 `caseSensitive`、`enabled` 与 vault 表。「导入」通过隐藏的 `<input type="file">` 读取 `.json`（2 MB 上限、10000 个敏感词、5000 条规则），校验失败显示行内错误且不修改配置；成功后显示确认提示，确认才通过 `mutate`（或退回逐个 `set`）一次性替换 `sensitiveWords`、`rules` 与文件中的 `exampleRule`，并同步编辑器草稿、清除规则脏状态与预览。导入是替换而非合并；与内置示例规则冲突的自定义规则 ID 会自动加后缀。
-- 开关与规则保存后由 `refreshConfig()` 重新读取 volatile 引用并重建规则引擎，下一条模型请求立即生效；存储、命令、引导说明等普通字段修改后由 DSH 重启插件。
+- 开关、规则与 `guidanceText` 保存后由 `refreshConfig()` 重新读取 volatile 引用并重建规则引擎，下一条模型请求立即生效；`persist`、`vaultPath`、`statePath`、`registerCommand`、`addGuidance` 等普通字段修改后由 DSH 重启插件。
 - 配置 UI 只编辑插件行配置；会话/工作区开关仍通过 `/filter` 命令与 `state.json` 管理。
 
 ## 7. 安全边界与限制
@@ -117,12 +118,12 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 - **不覆盖的调用**：绕过 `llm` `LlmRuntime` 的直连 HTTP 请求、嵌入在图片中的文字、模型事先知道而未从请求读取的信息。
 - **规则责任**：插件不做任何自动检测；哪些内容需要保护完全取决于用户的 `sensitiveWords` / `rules`。规则写错或漏写，内容就会原样发往模型。
 - **性能**：每次请求遍历所有内容字符串并按用户规则匹配；工具调用参数按块缓冲至闭合，增量 UI 可能比原来稍晚显示完整参数。
-- **模型行为**：模型必须逐字符原样复用 PUA ID；仅在开启过滤的会话中，系统提示会加入以 `HARD RULE` 开头的强约束段落，说明这些 ID 无语义、必须原样复制，并明确禁止解码、翻译、规范化、大小写折叠、拆分、合并、重排、遗漏、缩写、转义成 `\uXXXX`/HTML 实体、添加引号/反引号/格式或替换成相似符号、猜测值、描述；要求保留相邻文本/标点/其他 ID 的边界与空白，ID 嵌在单词、路径或命令中时保持周围文本不变，方框或空白显示下仍复制底层码点，并声明该约束覆盖其他要求翻译、总结、重排、转义或校验这些值的指令。若模型改写/截断 ID（PUA 字符较生僻，部分模型可能输出不稳定），还原不会发生，工具可能找不到路径或写回错误值。
+- **模型行为**：模型必须逐字符原样复用 PUA ID；仅在开启过滤的会话中，系统提示会加入引导段落（默认为以 `HARD RULE` 开头的强约束，可在设置 UI 中自定义；自定义文本按字面注入）。默认段落说明这些 ID 无语义、必须原样复制，并明确禁止解码、翻译、规范化、大小写折叠、拆分、合并、重排、遗漏、缩写、转义成 `\uXXXX`/HTML 实体、添加引号/反引号/格式或替换成相似符号、猜测值、描述；要求保留相邻文本/标点/其他 ID 的边界与空白，ID 嵌在单词、路径或命令中时保持周围文本不变，方框或空白显示下仍复制底层码点，并声明该约束覆盖其他要求翻译、总结、重排、转义或校验这些值的指令。若模型改写/截断 ID（PUA 字符较生僻，部分模型可能输出不稳定），还原不会发生，工具可能找不到路径或写回错误值。
 - **失败策略**：代理层异常会让该次模型调用失败，而不是放行未脱敏请求。
 
 ## 8. 源码与构建
 
 - 源码位于 `src/index.ts`、`src/lib/*.ts` 与 `src/client/index.ts`，使用 TypeScript strict 模式。
 - `scripts/build.mjs` 调用 esbuild：Host 源码编译为 `dist/**/*.js`（ESM + sourcemap），客户端源码打包为 `dist/client.js`（IIFE，React 与 `@deepseek-ai/dsh-client-ui-primitives/client` 由页面通过 loader 的 `require` 提供，均为 external、不打包副本；构建后会把 esbuild 重命名的 `require2` 参数恢复为 `require`，并把 primitives 的 require 统一为单引号）。`package.json` 的 `exports["."]` 指向 `dist/index.js`，`exports["./client"]` 指向 `dist/client.js`。
-- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 58 项回归测试）。
+- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 61 项回归测试）。
 - 运行时没有第三方依赖；`typescript`、`esbuild`、`@types/node`、`@types/react` 仅作为 devDependencies。修改 `src/` 后需重新构建，`npm pack` 的 `prepack` 也会自动构建。

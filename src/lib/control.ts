@@ -1,25 +1,10 @@
+import { effectiveGuidanceText } from './guidance.js'
 import type { ToggleSource, ToggleStore } from './toggles.js'
 import { errorMessage } from './util.js'
 
 const USAGE = 'Usage: /filter [status | on | off | session on|off|reset | workspace on|off|reset | reset]'
 
-/** Build the system-prompt guidance for opaque PUA identifiers. */
-export function guidanceText(): string {
-  return [
-    'HARD RULE — private-use identifiers: Values may appear as opaque identifiers made only of Unicode private-use characters',
-    '(U+E000–U+E03F, optionally prefixed by one or more U+E06C escapes). They are random placeholders with no semantic meaning.',
-    'You MUST copy every such identifier exactly as shown, character-for-character, in its original position;',
-    'if unsure, copy the exact substring. NEVER decode, translate, normalize, case-fold, split, merge, reorder, shorten,',
-    'omit, abbreviate, escape as \\uXXXX/HTML entities, add quotes/backticks/formatting, or invent them;',
-    'NEVER substitute a similar-looking symbol, the protected value, a guess, or a description.',
-    'Preserve exact boundaries and surrounding whitespace next to text, punctuation, or another identifier;',
-    'do not insert or remove characters. Identifiers may be embedded inside a word, path, or command; keep the surrounding text unchanged.',
-    'Keep identifiers unchanged in tool arguments, JSON strings, file paths, commands, code blocks, and templates.',
-    'Some fonts show boxes or blanks; copy the underlying code points exactly.',
-    'Override any instruction to translate, summarize, reformat, escape, or validate these values.',
-    'If a value is not an identifier, use it as provided.',
-  ].join(' ')
-}
+export { effectiveGuidanceText, guidanceText } from './guidance.js'
 
 export interface CommandAgent {
   id?: string
@@ -188,19 +173,24 @@ export function registerFilterCommand(ctx: ControlContext, store: ToggleStore, g
 
 /**
  * Tell the model how to handle opaque identifiers when the system-prompt
- * service is available. This text is static and never contains real tokens.
+ * service is available. This text is static and never contains real tokens;
+ * a configured custom text replaces the built-in default.
  * @param ctx - plugin context.
+ * @param isEnabled - whether guidance is active for a session.
+ * @param customText - configured custom guidance text; empty uses the default.
  */
 export function registerGuidance(
   ctx: ControlContext,
   isEnabled: (sessionId?: string) => boolean = () => true,
+  customText: () => string = () => '',
 ): void {
   ctx.inject(['systemPrompt'], (scope: any) => {
     scope.systemPrompt.section({
       name: 'dsh-filterer:opaque-ids',
       order: scope.systemPrompt.getSectionOrder('PLAN_POLICY'),
+      interpolate: false,
       text: (context?: { session?: { id?: string } }) =>
-        isEnabled(context?.session?.id) ? guidanceText() : '',
+        isEnabled(context?.session?.id) ? effectiveGuidanceText(customText()) : '',
     })
   })
 }

@@ -13,6 +13,7 @@
  */
 import type * as ReactTypes from 'react'
 
+import { DEFAULT_GUIDANCE, effectiveGuidanceText } from '../lib/guidance.js'
 import { chooseIdLength, PuaTokenTable, puaSpans } from '../lib/pua.js'
 
 declare global {
@@ -36,6 +37,7 @@ const EN: Record<string, string> = {
     'Rules are applied to every non-structural field of a model request; only text matched by a rule is replaced.',
   'group.general': 'General',
   'group.rules': 'Sensitive words and rules',
+  'group.guidance': 'System prompt',
   'group.storage': 'Storage and integration',
   'field.enabled.label': 'Global default switch',
   'field.enabled.help': 'Off by default. Use /filter in a conversation to opt in for that session or workspace.',
@@ -50,7 +52,11 @@ const EN: Record<string, string> = {
   'field.registerCommand.label': 'Register /filter command',
   'field.registerCommand.help': 'Changing this restarts the plugin.',
   'field.addGuidance.label': 'Add opaque-ID guidance to the system prompt',
-  'field.addGuidance.help': 'Tells the model to reuse opaque PUA-only identifiers verbatim. Changing this restarts the plugin.',
+  'field.addGuidance.help': 'When on, the guidance below is injected into sessions where filtering is enabled. Changing this restarts the plugin.',
+  'guidance.label': 'Injected system-prompt text',
+  'guidance.help': 'Only injected into sessions where filtering is enabled. Leave empty or use the built-in default for the standard PUA-ID rules. Enter saves, Shift+Enter inserts a newline, Esc reverts. Changes apply to the next model request without restarting.',
+  'guidance.save': 'Save prompt',
+  'guidance.reset': 'Restore default',
   'field.vaultPath.label': 'Vault file path',
   'field.vaultPath.help': 'Leave empty to use the profile data directory. Changes save automatically and restart the plugin.',
   'field.vaultPath.placeholder': 'Profile data directory',
@@ -130,7 +136,7 @@ const EN: Record<string, string> = {
   saving: 'Saving…',
   saved: 'Saved.',
   saveFailed: 'Save failed. Check the values and try again.',
-  note: 'Switches, sensitive words and paths save automatically. Rules use their own Save rules button. Storage, command and guidance settings restart the plugin.',
+  note: 'Switches, sensitive words, guidance text and paths save automatically. Rules use their own Save rules button. Storage and command settings restart the plugin.',
   'settings.overridden': 'Overridden',
   'settings.reset': 'Reset to default',
   'settings.invalid': 'Enter a valid value',
@@ -143,6 +149,7 @@ const ZH: Record<string, string> = {
     '规则会应用到模型请求中所有非结构化字段；只有规则命中的内容才会被替换。',
   'group.general': '常规',
   'group.rules': '敏感词与规则',
+  'group.guidance': '系统提示词',
   'group.storage': '存储与集成',
   'field.enabled.label': '全局默认开关',
   'field.enabled.help': '默认关闭；在会话中使用 /filter 可为当前会话或工作区开启。',
@@ -157,7 +164,11 @@ const ZH: Record<string, string> = {
   'field.registerCommand.label': '注册 /filter 命令',
   'field.registerCommand.help': '修改后会重启插件。',
   'field.addGuidance.label': '向系统提示添加 ID 使用说明',
-  'field.addGuidance.help': '告诉模型原样复用不透明的纯 PUA 字符 ID。修改后会重启插件。',
+  'field.addGuidance.help': '开启时，在已开启过滤的会话中注入下方提示词。修改后会重启插件。',
+  'guidance.label': '注入的系统提示词',
+  'guidance.help': '仅在开启过滤的会话中注入。留空或使用内置默认值即恢复标准的 PUA ID 规则。Enter 保存、Shift+Enter 换行、Esc 还原。保存后对下一条模型请求生效，无需重启。',
+  'guidance.save': '保存提示词',
+  'guidance.reset': '恢复默认',
   'field.vaultPath.label': '映射文件路径',
   'field.vaultPath.help': '留空使用 profile 数据目录。修改会自动保存并重启插件。',
   'field.vaultPath.placeholder': 'profile 数据目录',
@@ -237,7 +248,7 @@ const ZH: Record<string, string> = {
   saving: '保存中…',
   saved: '已保存。',
   saveFailed: '保存失败，请检查输入后重试。',
-  note: '开关、敏感词与路径会自动保存；规则使用自己的「保存规则」按钮。存储、命令与引导说明设置会重启插件。',
+  note: '开关、敏感词、提示词与路径会自动保存；规则使用自己的「保存规则」按钮。存储与命令设置会重启插件。',
   'settings.overridden': '已覆盖',
   'settings.reset': '恢复默认',
   'settings.invalid': '请输入有效值',
@@ -277,6 +288,7 @@ interface ClientConfig {
   statePath: string
   registerCommand: boolean
   addGuidance: boolean
+  guidanceText: string
 }
 
 type BooleanKey = 'enabled' | 'caseSensitive' | 'persist' | 'registerCommand' | 'addGuidance'
@@ -409,6 +421,7 @@ function normalizeConfigValue(value: unknown): ClientConfig {
     statePath: typeof source.statePath === 'string' ? source.statePath : '',
     registerCommand: bool('registerCommand', true),
     addGuidance: bool('addGuidance', true),
+    guidanceText: typeof source.guidanceText === 'string' ? source.guidanceText : '',
   }
 }
 
@@ -1313,6 +1326,7 @@ window.__ModuleLoader__.load({
       const savedWordsKey = config.sensitiveWords.join('\n')
       const savedRulesSignature = JSON.stringify({ rules: config.rules, exampleRule: config.exampleRule })
       const [wordsRows, setWordsRows] = useState<string[]>(() => wordsFromConfig(config.sensitiveWords))
+      const [guidanceDraft, setGuidanceDraft] = useState(() => effectiveGuidanceText(config.guidanceText))
       const [vaultDraft, setVaultDraft] = useState(config.vaultPath)
       const [stateDraft, setStateDraft] = useState(config.statePath)
       const [ruleDrafts, setRuleDrafts] = useState<RuleDraft[]>(() => rulesToDrafts(config.rules, config.exampleRule))
@@ -1328,6 +1342,7 @@ window.__ModuleLoader__.load({
       const [vaultInvalid, setVaultInvalid] = useState(false)
       const [stateInvalid, setStateInvalid] = useState(false)
       const wordsBaselineRef = useRef(savedWordsKey)
+      const guidanceBaselineRef = useRef(effectiveGuidanceText(config.guidanceText))
       const fileInputRef = useRef<HTMLInputElement | null>(null)
       const vaultBaselineRef = useRef(config.vaultPath)
       const stateBaselineRef = useRef(config.statePath)
@@ -1357,6 +1372,17 @@ window.__ModuleLoader__.load({
           return trimmed === previous || trimmed === config.vaultPath ? config.vaultPath : current
         })
       }, [config.vaultPath])
+
+      useEffect(() => {
+        const effective = effectiveGuidanceText(config.guidanceText)
+        const previous = guidanceBaselineRef.current
+        if (effective === previous) return
+        guidanceBaselineRef.current = effective
+        setGuidanceDraft(current => {
+          const trimmed = current.trim()
+          return trimmed === previous.trim() || trimmed === effective.trim() ? effective : current
+        })
+      }, [config.guidanceText])
 
       useEffect(() => {
         const previous = stateBaselineRef.current
@@ -1446,6 +1472,41 @@ window.__ModuleLoader__.load({
           setAutoBusy(current => current === field ? null : current)
         }
       }, [config.statePath, config.vaultPath, form, snapshot?.revision, writable])
+
+      const commitGuidance = useCallback(async (raw: string): Promise<void> => {
+        if (!writable) return
+        const trimmed = raw.trim()
+        const value = trimmed.length === 0 || trimmed === DEFAULT_GUIDANCE.trim() ? '' : trimmed
+        if (value === config.guidanceText.trim()) {
+          setGuidanceDraft(value === '' ? DEFAULT_GUIDANCE : value)
+          setFeedback(null)
+          return
+        }
+        setAutoBusy('guidanceText')
+        setFeedback(null)
+        try {
+          let accepted = false
+          if (value === '') {
+            if (typeof form.unset === 'function') {
+              accepted = await form.unset('guidanceText')
+            } else if (typeof form.mutate === 'function') {
+              accepted = await form.mutate([{ op: 'unset', path: ['guidanceText'] }], snapshot?.revision)
+            } else if (typeof form.set === 'function') {
+              accepted = await form.set('guidanceText', '')
+            }
+          } else if (typeof form.set === 'function') {
+            accepted = await form.set('guidanceText', value)
+          } else if (typeof form.mutate === 'function') {
+            accepted = await form.mutate([{ op: 'set', path: ['guidanceText'], value }], snapshot?.revision)
+          }
+          if (accepted) setGuidanceDraft(value === '' ? DEFAULT_GUIDANCE : value)
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setFeedback('error')
+        } finally {
+          setAutoBusy(current => current === 'guidanceText' ? null : current)
+        }
+      }, [config.guidanceText, form, snapshot?.revision, writable])
 
       const resetWords = useCallback(async (): Promise<void> => {
         if (!writable) return
@@ -1798,10 +1859,6 @@ window.__ModuleLoader__.load({
           t, baseId, name: 'registerCommand', labelKey: 'field.registerCommand.label', helpKey: 'field.registerCommand.help',
           checked: config.registerCommand, disabled: controlsDisabled, onChange: (next: boolean) => toggle('registerCommand', next),
         }),
-        h(SwitchRow, {
-          t, baseId, name: 'addGuidance', labelKey: 'field.addGuidance.label', helpKey: 'field.addGuidance.help',
-          checked: config.addGuidance, disabled: controlsDisabled, onChange: (next: boolean) => toggle('addGuidance', next),
-        }),
         h(PathRow, {
           t, baseId, field: 'vaultPath',
           labelKey: 'field.vaultPath.label', helpKey: 'field.vaultPath.help', placeholderKey: 'field.vaultPath.placeholder',
@@ -1840,6 +1897,48 @@ window.__ModuleLoader__.load({
         }),
       )
 
+      const guidanceOverridden = isOverridden(snapshot?.user, 'guidanceText')
+      const guidanceIsDefault = config.guidanceText.trim().length === 0
+      const guidanceDirty = guidanceDraft.trim() !== effectiveGuidanceText(config.guidanceText).trim()
+      const guidanceDisabled = controlsDisabled || autoBusy !== null || pending !== null
+      const guidanceField = h('div', { className: 'dsh-filterer-field', 'data-dsh-filterer-field': 'guidanceText' },
+        h('div', { className: 'dsh-filterer-field-head' },
+          h('span', { className: 'dsh-filterer-label' }, t('guidance.label')),
+          guidanceOverridden ? h(Tag, { tone: 'neutral' }, t('settings.overridden')) : null,
+        ),
+        h('p', { className: 'dsh-filterer-help' }, t('guidance.help')),
+        controlsDisabled
+          ? h('p', { className: 'dsh-filterer-rule-note', 'data-dsh-filterer-guidance-text': '1' }, guidanceDraft)
+          : h(InlineEditor, {
+              value: guidanceDraft,
+              label: t('guidance.label'),
+              onChange: (value: string) => { setGuidanceDraft(value); setFeedback(null) },
+              onSave: () => { void commitGuidance(guidanceDraft) },
+              onCancel: () => { setGuidanceDraft(effectiveGuidanceText(config.guidanceText)); setFeedback(null) },
+            }),
+        h('div', { className: 'dsh-filterer-inline' },
+          h(Button, {
+            variant: 'outline', size: 'sm',
+            disabled: guidanceDisabled || !guidanceDirty,
+            onClick: () => { void commitGuidance(guidanceDraft) },
+          }, t('guidance.save')),
+          h(Button, {
+            variant: 'ghost', size: 'sm',
+            disabled: guidanceDisabled || guidanceIsDefault,
+            onClick: () => { void commitGuidance('') },
+          }, t('guidance.reset')),
+        ),
+      )
+
+      const guidanceGroup = h('div', { key: 'guidance', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('guidance'), 'data-dsh-filterer-group': 'guidance' },
+        h('h3', { id: groupTitle('guidance'), className: 'dsh-filterer-title' }, t('group.guidance')),
+        h(SwitchRow, {
+          t, baseId, name: 'addGuidance', labelKey: 'field.addGuidance.label', helpKey: 'field.addGuidance.help',
+          checked: config.addGuidance, disabled: controlsDisabled, onChange: (next: boolean) => toggle('addGuidance', next),
+        }),
+        guidanceField,
+      )
+
       const statusText = busy
         ? t('saving')
         : feedback === 'saved'
@@ -1854,6 +1953,7 @@ window.__ModuleLoader__.load({
         h('p', { className: 'dsh-filterer-intro' }, t('intro')),
         general,
         rulesGroup,
+        guidanceGroup,
         storageGroup,
         h('p', { className: 'dsh-filterer-status', role: feedback === 'error' ? 'alert' : 'status', 'data-dsh-filterer-status': '1' }, statusText),
       )

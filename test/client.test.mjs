@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import test from 'node:test'
 
 import { Config } from '../dist/index.js'
+import { DEFAULT_GUIDANCE } from '../dist/lib/guidance.js'
 import { makePrimitivesStub, normalizeChildren } from './support/client-harness.mjs'
 
 const bundle = fs.readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8')
@@ -165,6 +166,7 @@ const DEFAULT_VALUE = {
   statePath: '',
   registerCommand: true,
   addGuidance: true,
+  guidanceText: '',
 }
 
 function mountClient(overrides = {}) {
@@ -425,7 +427,7 @@ test('toggles save through configForms.set and report save feedback', async () =
   assert.ok(textOf(tree).includes('Rules are applied to every non-structural field of a model request; only text matched by a rule is replaced.'))
 
   const groups = collect(tree, node => typeof node.props?.['data-dsh-filterer-group'] === 'string')
-  assert.equal(groups.map(node => node.props['data-dsh-filterer-group']).join(','), 'general,rules,storage')
+  assert.equal(groups.map(node => node.props['data-dsh-filterer-group']).join(','), 'general,rules,guidance,storage')
   for (const group of groups) {
     const key = group.props['data-dsh-filterer-group']
     assert.equal(group.props.role, 'group')
@@ -437,7 +439,7 @@ test('toggles save through configForms.set and report save feedback', async () =
 
   const status = () => find(tree, node => node.props?.['data-dsh-filterer-status'] === '1')
   assert.equal(status().props.role, 'status')
-  assert.equal(textOf(status()), 'Switches, sensitive words and paths save automatically. Rules use their own Save rules button. Storage, command and guidance settings restart the plugin.')
+  assert.equal(textOf(status()), 'Switches, sensitive words, guidance text and paths save automatically. Rules use their own Save rules button. Storage and command settings restart the plugin.')
 
   const general = groups[0]
   const switches = collect(general, node => node.type === h.primitives.Switch)
@@ -470,6 +472,66 @@ test('toggles save through configForms.set and report save feedback', async () =
   assert.equal(textOf(status()), 'Save failed. Check the values and try again.')
 })
 
+test('system prompt guidance can be edited, saved and restored to default', async () => {
+  const h = mountClient({
+    value: { ...DEFAULT_VALUE, sensitiveWords: [], rules: [], addGuidance: true, guidanceText: '' },
+  })
+  let tree = h.renderCard()
+  const editorOf = current => find(current, node => node.type === h.primitives.InlineEditor
+    && node.props.label === 'Injected system-prompt text')
+  const buttonOf = (current, label) => find(current, node => node.type === h.primitives.Button && textOf(node) === label)
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  assert.ok(textOf(tree).includes('Only injected into sessions where filtering is enabled.'))
+  const editor = editorOf(tree)
+  assert.ok(editor)
+  assert.equal(editor.props.value, DEFAULT_GUIDANCE)
+  assert.equal(buttonOf(tree, 'Save prompt').props.disabled, true)
+  assert.equal(buttonOf(tree, 'Restore default').props.disabled, true)
+
+  editor.props.onChange('Custom guidance with {literal} braces')
+  tree = h.renderCard()
+  assert.equal(buttonOf(tree, 'Save prompt').props.disabled, false)
+  buttonOf(tree, 'Save prompt').props.onClick()
+  await flush()
+  same(h.calls.at(-1), ['guidanceText', 'Custom guidance with {literal} braces'])
+  h.snapshot.value = { ...h.snapshot.value, guidanceText: 'Custom guidance with {literal} braces' }
+  tree = h.renderCard()
+  assert.equal(editorOf(tree).props.value, 'Custom guidance with {literal} braces')
+  assert.equal(buttonOf(tree, 'Restore default').props.disabled, false)
+
+  editorOf(tree).props.onChange('discard me')
+  tree = h.renderCard()
+  editorOf(tree).props.onCancel()
+  tree = h.renderCard()
+  assert.equal(editorOf(tree).props.value, 'Custom guidance with {literal} braces')
+
+  buttonOf(tree, 'Restore default').props.onClick()
+  await flush()
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['guidanceText'] }], 3])
+})
+
+test('saving the built-in guidance text clears a custom override', async () => {
+  const h = mountClient({
+    value: { ...DEFAULT_VALUE, sensitiveWords: [], rules: [], guidanceText: '  My custom prompt  ' },
+  })
+  let tree = h.renderCard()
+  const editorOf = current => find(current, node => node.type === h.primitives.InlineEditor
+    && node.props.label === 'Injected system-prompt text')
+  assert.equal(editorOf(tree).props.value, 'My custom prompt')
+  editorOf(tree).props.onChange(DEFAULT_GUIDANCE)
+  tree = h.renderCard()
+  const save = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Save prompt')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+  save.props.onClick()
+  await Promise.resolve()
+  await Promise.resolve()
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['guidanceText'] }], 3])
+})
+
 test('loading, unavailable and read-only profiles render the primitive states', () => {
   const h = mountClient({ status: 'loading', value: { ...DEFAULT_VALUE, rules: [] } })
   let tree = h.renderCard()
@@ -492,6 +554,9 @@ test('loading, unavailable and read-only profiles render the primitive states', 
   assert.equal(switches.length, 6)
   assert.ok(switches.every(node => node.props.disabled === true))
   assert.equal(find(tree, node => node.type === h.primitives.InlineEditor), undefined)
+  const readOnlyGuidance = find(tree, node => node.props?.['data-dsh-filterer-guidance-text'] === '1')
+  assert.ok(readOnlyGuidance)
+  assert.equal(textOf(readOnlyGuidance), DEFAULT_GUIDANCE)
   const codeBlocks = collect(tree, node => node.type === h.primitives.CodeBlock)
   assert.ok(codeBlocks.some(node => node.props.code.includes('EXAMPLE_SECRET_ABCD1234')))
   const buttons = collect(tree, node => node.type === h.primitives.Button)

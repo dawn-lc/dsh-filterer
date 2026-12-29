@@ -70,7 +70,11 @@ function createConfigSchema(z2) {
     vaultPath: z2.string().default("").description("Vault file path. Empty uses the profile data directory. Changing this restarts the plugin."),
     statePath: z2.string().default("").description("Toggle state file path. Empty uses the profile data directory. Changing this restarts the plugin."),
     registerCommand: z2.boolean().default(true).description("Register the /filter command. Changing this restarts the plugin."),
-    addGuidance: z2.boolean().default(true).description("Add the opaque-ID guidance section to the system prompt. Changing this restarts the plugin.")
+    addGuidance: z2.boolean().default(true).description("Add the opaque-ID guidance section to the system prompt. Changing this restarts the plugin."),
+    guidanceText: live(
+      z2.string().default(""),
+      "Optional custom replacement for the built-in system-prompt guidance text. Empty uses the built-in text."
+    )
   }).default({});
 }
 const fallbackConfig = {

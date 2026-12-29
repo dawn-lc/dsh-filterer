@@ -68,7 +68,7 @@ function apply(ctx, rawConfig) {
   };
   ctx.effect(() => installLlmTransportProxy(ctx, () => engine, shouldFilter, sessionKeyOf), "dsh-filterer: model transport proxy");
   if (currentConfig.registerCommand) registerFilterCommand(ctx, store, () => refreshConfig().enabled);
-  if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor);
+  if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor, () => refreshConfig().guidanceText);
 }
 export {
   ConfigSchema as Config,

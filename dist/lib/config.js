@@ -12,7 +12,8 @@ const CONFIG_KEYS = [
   "vaultPath",
   "statePath",
   "registerCommand",
-  "addGuidance"
+  "addGuidance",
+  "guidanceText"
 ];
 function fail(message) {
   throw new Error(`${PLUGIN_NAME}: ${message}`);
@@ -100,6 +101,11 @@ function normalizeStatePath(value) {
   if (typeof value !== "string") fail("statePath must be a string");
   return value;
 }
+function normalizeGuidanceText(value) {
+  if (value === void 0) return "";
+  if (typeof value !== "string") fail("guidanceText must be a string");
+  return value.trim();
+}
 function normalizeConfig(raw) {
   const input = raw === void 0 ? {} : isPlainObject(raw) ? raw : fail("config must be an object");
   return {
@@ -117,7 +123,8 @@ function normalizeConfig(raw) {
     vaultPath: normalizeVaultPath(input.vaultPath),
     statePath: normalizeStatePath(input.statePath),
     registerCommand: readBoolean(input, "registerCommand", true),
-    addGuidance: readBoolean(input, "addGuidance", true)
+    addGuidance: readBoolean(input, "addGuidance", true),
+    guidanceText: normalizeGuidanceText(input.guidanceText)
   };
 }
 function unwrapConfigValue(value) {

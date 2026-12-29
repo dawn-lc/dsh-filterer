@@ -93,5 +93,5 @@ export function apply(ctx: any, rawConfig?: unknown): void {
 
   ctx.effect(() => installLlmTransportProxy(ctx, () => engine, shouldFilter, sessionKeyOf), 'dsh-filterer: model transport proxy')
   if (currentConfig.registerCommand) registerFilterCommand(ctx, store, () => refreshConfig().enabled)
-  if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor)
+  if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor, () => refreshConfig().guidanceText)
 }
