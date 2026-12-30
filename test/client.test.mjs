@@ -95,6 +95,8 @@ const LAYOUT_CLASSES = [
   'dsh-filterer-stack',
   'dsh-filterer-list-row',
   'dsh-filterer-list-control',
+  'dsh-filterer-words-search',
+  'dsh-filterer-words-pager',
   'dsh-filterer-flags-width',
   'dsh-filterer-short-width',
   'dsh-filterer-field-row',
@@ -222,7 +224,13 @@ function mountClient(overrides = {}) {
   const ctx = {
     locale: {
       register(namespace, value) { dictionaries[namespace] = value; return () => {} },
-      bind(namespace) { return key => dictionaries[namespace]?.en?.[key] ?? key },
+      bind(namespace) {
+        return (key, params) => {
+          const template = dictionaries[namespace]?.en?.[key] ?? key
+          if (params === undefined) return template
+          return template.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match)
+        }
+      },
     },
     effect(callback) { return callback() },
     inject(names, callback) { if (names.includes('configForms')) callback(child) },
@@ -589,7 +597,8 @@ test('sensitive words and paths save automatically on blur, Enter and reset', as
   const wordsField = wordsFieldOf(tree)
   assert.ok(wordsField)
   assert.ok(textOf(wordsField).includes('One word per field. They are replaced wherever they occur in a request content field; changes save automatically.'))
-  let wordInputs = collect(wordsField, node => node.type === h.primitives.Input)
+  const wordInputsOf = current => collect(current, node => node.type === h.primitives.Input && node.props.className === 'dsh-filterer-list-control')
+  let wordInputs = wordInputsOf(wordsField)
   assert.equal(wordInputs.length, 1)
   assert.equal(wordInputs[0].props.value, 'SECRET')
   assert.equal(wordInputs[0].props['aria-label'], 'Sensitive words 1')
@@ -607,7 +616,7 @@ test('sensitive words and paths save automatically on blur, Enter and reset', as
   assert.ok(addWord)
   addWord.props.onClick()
   tree = h.renderCard()
-  wordInputs = collect(wordsFieldOf(tree), node => node.type === h.primitives.Input)
+  wordInputs = wordInputsOf(wordsFieldOf(tree))
   assert.equal(wordInputs.length, 2)
   assert.equal(wordInputs[1].props.value, '')
   wordInputs[1].props.onChange({ target: { value: 'TOKEN' } })
@@ -636,7 +645,7 @@ test('sensitive words and paths save automatically on blur, Enter and reset', as
   await flush()
   same(h.mutations.at(-1), [[{ op: 'unset', path: ['sensitiveWords'] }], 3])
   tree = h.renderCard()
-  assert.equal(collect(wordsFieldOf(tree), node => node.type === h.primitives.Input)[0].props.value, '')
+  assert.equal(wordInputsOf(wordsFieldOf(tree))[0].props.value, '')
 
   // Path fields are compact two-column rows with native Inputs: label + help on
   // the left, input on the right. They write on blur and Enter, revert on Escape,
@@ -769,6 +778,353 @@ test('sensitive words and paths save automatically on blur, Enter and reset', as
   assert.equal(pathInputsOf(h.renderCard()).vault.props.value, '')
 })
 
+test('sensitive words search filters rows and keeps hidden drafts on save', async () => {
+  const h = mountClient({
+    value: { ...DEFAULT_VALUE, sensitiveWords: ['Alpha', 'Beta', 'alphabet', 'Delta', 'Alpha Two'], rules: [] },
+  })
+  let tree = h.renderCard()
+  const wordsFieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'sensitiveWords')
+  const wordsWrapperOf = current => find(current, node => node.props?.['data-dsh-filterer-words'] === '1')
+  const searchOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-search'] === '1')
+  const rowsOf = current => collect(wordsFieldOf(current), node => typeof node.props?.['data-word-index'] === 'number')
+  const inputsOf = current => collect(wordsFieldOf(current), node => node.type === h.primitives.Input && node.props.className === 'dsh-filterer-list-control')
+  const summaryOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-summary'] === '1')
+  const clearOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-clear'] === '1')
+  const pagerOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-pager'] === '1')
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  const search = searchOf(tree)
+  assert.ok(search)
+  assert.equal(search.props.type, 'search')
+  assert.equal(search.props.value, '')
+  assert.equal(search.props.placeholder, 'Search sensitive words')
+  assert.equal(search.props['aria-label'], 'Search sensitive words')
+  assert.equal(search.props['aria-describedby'], 'test-id-words-help')
+  assert.equal(search.props.className, 'dsh-filterer-words-search')
+  assert.equal(search.props.disabled, false)
+  assert.equal(rowsOf(tree).length, 5)
+  assert.equal(summaryOf(tree), undefined)
+  assert.equal(clearOf(tree), undefined)
+  assert.equal(pagerOf(tree), undefined)
+
+  // Case-insensitive substring search keeps the underlying row indices.
+  search.props.onChange({ target: { value: 'alpha' } })
+  tree = h.renderCard()
+  same(rowsOf(tree).map(node => node.props['data-word-index']), [0, 2, 4])
+  same(inputsOf(tree).map(node => node.props.value), ['Alpha', 'alphabet', 'Alpha Two'])
+  assert.ok(summaryOf(tree))
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–3 of 3')
+  assert.ok(clearOf(tree))
+  assert.equal(textOf(clearOf(tree)), 'Clear search')
+  assert.equal(pagerOf(tree), undefined)
+
+  // Editing a filtered row updates its real index; hidden drafts survive the save.
+  inputsOf(tree)[2].props.onChange({ target: { value: 'Alpha Three' } })
+  tree = h.renderCard()
+  same(inputsOf(tree).map(node => node.props.value), ['Alpha', 'alphabet', 'Alpha Three'])
+  wordsWrapperOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['sensitiveWords', ['Alpha', 'Beta', 'alphabet', 'Delta', 'Alpha Three']])
+
+  // Matching trims the query and ignores case; a miss renders the empty state.
+  searchOf(tree).props.onChange({ target: { value: '  BETA  ' } })
+  tree = h.renderCard()
+  same(inputsOf(tree).map(node => node.props.value), ['Beta'])
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–1 of 1')
+  searchOf(tree).props.onChange({ target: { value: 'missing' } })
+  tree = h.renderCard()
+  assert.equal(rowsOf(tree).length, 0)
+  assert.equal(inputsOf(tree).length, 0)
+  assert.equal(summaryOf(tree), undefined)
+  const empty = find(wordsFieldOf(tree), node => node.props?.['data-dsh-filterer-words-empty'] === '1')
+  assert.ok(empty)
+  assert.equal(textOf(empty), 'No sensitive words match this search.')
+
+  // Clear search restores the whole list.
+  clearOf(tree).props.onClick()
+  tree = h.renderCard()
+  assert.equal(searchOf(tree).props.value, '')
+  assert.equal(rowsOf(tree).length, 5)
+  assert.equal(summaryOf(tree), undefined)
+  assert.equal(clearOf(tree), undefined)
+
+  // Escape clears a non-empty search without touching the rows.
+  searchOf(tree).props.onChange({ target: { value: 'delta' } })
+  tree = h.renderCard()
+  let prevented = false
+  searchOf(tree).props.onKeyDown({ key: 'Escape', preventDefault() { prevented = true } })
+  tree = h.renderCard()
+  assert.equal(prevented, true)
+  assert.equal(searchOf(tree).props.value, '')
+  assert.equal(rowsOf(tree).length, 5)
+  same(inputsOf(tree).map(node => node.props.value), ['Alpha', 'Beta', 'alphabet', 'Delta', 'Alpha Three'])
+
+  // A row being edited stays visible even if its text stops matching; it
+  // leaves the filtered view once focus moves away.
+  searchOf(tree).props.onChange({ target: { value: 'delta' } })
+  tree = h.renderCard()
+  same(inputsOf(tree).map(node => node.props.value), ['Delta'])
+  rowsOf(tree)[0].props.onFocus()
+  tree = h.renderCard()
+  inputsOf(tree)[0].props.onChange({ target: { value: 'omega' } })
+  tree = h.renderCard()
+  same(inputsOf(tree).map(node => node.props.value), ['omega'])
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–1 of 1')
+  wordsFieldOf(tree).props.onBlur()
+  tree = h.renderCard()
+  assert.equal(rowsOf(tree).length, 0)
+  assert.ok(find(wordsFieldOf(tree), node => node.props?.['data-dsh-filterer-words-empty'] === '1'))
+})
+
+test('sensitive words paginate ten rows per page and keep row indices stable', async () => {
+  const words = Array.from({ length: 25 }, (_, index) => `word-${String(index + 1).padStart(2, '0')}`)
+  const h = mountClient({ value: { ...DEFAULT_VALUE, sensitiveWords: words, rules: [] } })
+  let tree = h.renderCard()
+  const wordsFieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'sensitiveWords')
+  const wordsWrapperOf = current => find(current, node => node.props?.['data-dsh-filterer-words'] === '1')
+  const rowsOf = current => collect(wordsFieldOf(current), node => typeof node.props?.['data-word-index'] === 'number')
+  const inputsOf = current => collect(wordsFieldOf(current), node => node.type === h.primitives.Input && node.props.className === 'dsh-filterer-list-control')
+  const summaryOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-summary'] === '1')
+  const pageOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-page'] === '1')
+  const prevOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-prev'] === '1')
+  const nextOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-next'] === '1')
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  let rows = rowsOf(tree)
+  assert.equal(rows.length, 10)
+  assert.equal(rows[0].props['data-word-index'], 0)
+  assert.equal(rows[9].props['data-word-index'], 9)
+  same(inputsOf(tree).map(node => node.props.value), words.slice(0, 10))
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–10 of 25')
+  assert.equal(textOf(pageOf(tree)), 'Page 1 of 3')
+  assert.equal(textOf(prevOf(tree)), 'Previous page')
+  assert.equal(textOf(nextOf(tree)), 'Next page')
+  assert.equal(prevOf(tree).props.disabled, true)
+  assert.equal(nextOf(tree).props.disabled, false)
+
+  nextOf(tree).props.onClick()
+  tree = h.renderCard()
+  rows = rowsOf(tree)
+  same(rows.map(node => node.props['data-word-index']), [10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+  same(inputsOf(tree).map(node => node.props.value), words.slice(10, 20))
+  assert.equal(textOf(summaryOf(tree)), 'Showing 11–20 of 25')
+  assert.equal(textOf(pageOf(tree)), 'Page 2 of 3')
+  assert.equal(prevOf(tree).props.disabled, false)
+  assert.equal(nextOf(tree).props.disabled, false)
+  assert.equal(inputsOf(tree)[0].props['aria-label'], 'Sensitive words 11')
+
+  nextOf(tree).props.onClick()
+  tree = h.renderCard()
+  rows = rowsOf(tree)
+  same(rows.map(node => node.props['data-word-index']), [20, 21, 22, 23, 24])
+  assert.equal(textOf(summaryOf(tree)), 'Showing 21–25 of 25')
+  assert.equal(textOf(pageOf(tree)), 'Page 3 of 3')
+  assert.equal(nextOf(tree).props.disabled, true)
+  prevOf(tree).props.onClick()
+  tree = h.renderCard()
+  assert.equal(textOf(pageOf(tree)), 'Page 2 of 3')
+
+  // Editing on page 2 writes the underlying row, not the first row of the list.
+  inputsOf(tree)[0].props.onChange({ target: { value: 'changed-11' } })
+  tree = h.renderCard()
+  wordsWrapperOf(tree).props.onBlur()
+  await flush()
+  const saved = h.calls.at(-1)
+  assert.equal(saved[0], 'sensitiveWords')
+  assert.equal(saved[1].length, 25)
+  assert.equal(saved[1][0], 'word-01')
+  assert.equal(saved[1][10], 'changed-11')
+  assert.equal(saved[1][24], 'word-25')
+
+  // Removing the first row on page 2 shifts only the underlying list.
+  const removeFirst = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && node.props['aria-label'] === 'Remove word 11')
+  assert.ok(removeFirst)
+  removeFirst.props.onClick()
+  tree = h.renderCard()
+  rows = rowsOf(tree)
+  assert.equal(rows.length, 10)
+  same(rows.map(node => node.props['data-word-index']).slice(0, 2), [10, 11])
+  same(inputsOf(tree).map(node => node.props.value).slice(0, 2), ['word-12', 'word-13'])
+  assert.equal(textOf(summaryOf(tree)), 'Showing 11–20 of 24')
+  assert.equal(textOf(pageOf(tree)), 'Page 2 of 3')
+
+  // Deleting the last rows of the last page clamps the view to the new last page.
+  nextOf(tree).props.onClick()
+  tree = h.renderCard()
+  assert.equal(textOf(pageOf(tree)), 'Page 3 of 3')
+  for (let remaining = 4; remaining > 0; remaining -= 1) {
+    const lastRow = rowsOf(tree).at(-1)
+    assert.ok(lastRow)
+    const remove = find(lastRow, node => node.type === h.primitives.Button && typeof node.props['aria-label'] === 'string' && node.props['aria-label'].startsWith('Remove word '))
+    assert.ok(remove)
+    remove.props.onClick()
+    tree = h.renderCard()
+  }
+  rows = rowsOf(tree)
+  assert.equal(rows.length, 10)
+  assert.equal(rows[0].props['data-word-index'], 10)
+  assert.equal(textOf(summaryOf(tree)), 'Showing 11–20 of 20')
+  assert.equal(textOf(pageOf(tree)), 'Page 2 of 2')
+  assert.equal(nextOf(tree).props.disabled, true)
+  assert.equal(prevOf(tree).props.disabled, false)
+
+  // Adding a word jumps to the page containing the new blank row.
+  const addWord = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && textOf(node) === 'Add word')
+  assert.ok(addWord)
+  addWord.props.onClick()
+  tree = h.renderCard()
+  rows = rowsOf(tree)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].props['data-word-index'], 20)
+  same(inputsOf(tree).map(node => node.props.value), [''])
+  assert.equal(textOf(summaryOf(tree)), 'Showing 21–21 of 21')
+  assert.equal(textOf(pageOf(tree)), 'Page 3 of 3')
+  assert.equal(prevOf(tree).props.disabled, false)
+  assert.equal(nextOf(tree).props.disabled, true)
+})
+
+test('sensitive words search paginates matches and adding a word clears the search', () => {
+  const words = Array.from({ length: 30 }, (_, index) => `secret-${index + 1}`)
+  const h = mountClient({ value: { ...DEFAULT_VALUE, sensitiveWords: words, rules: [] } })
+  let tree = h.renderCard()
+  const wordsFieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'sensitiveWords')
+  const searchOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-search'] === '1')
+  const rowsOf = current => collect(wordsFieldOf(current), node => typeof node.props?.['data-word-index'] === 'number')
+  const inputsOf = current => collect(wordsFieldOf(current), node => node.type === h.primitives.Input && node.props.className === 'dsh-filterer-list-control')
+  const summaryOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-summary'] === '1')
+  const pageOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-page'] === '1')
+  const prevOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-prev'] === '1')
+  const nextOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-next'] === '1')
+  const clearOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-clear'] === '1')
+
+  searchOf(tree).props.onChange({ target: { value: 'secret-2' } })
+  tree = h.renderCard()
+  assert.equal(rowsOf(tree).length, 10)
+  assert.equal(rowsOf(tree)[0].props['data-word-index'], 1)
+  assert.equal(rowsOf(tree)[1].props['data-word-index'], 19)
+  assert.equal(inputsOf(tree)[0].props.value, 'secret-2')
+  assert.equal(inputsOf(tree)[0].props['aria-label'], 'Sensitive words 2')
+  assert.equal(inputsOf(tree)[1].props['aria-label'], 'Sensitive words 20')
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–10 of 11')
+  assert.equal(textOf(pageOf(tree)), 'Page 1 of 2')
+  assert.equal(nextOf(tree).props.disabled, false)
+
+  nextOf(tree).props.onClick()
+  tree = h.renderCard()
+  assert.equal(textOf(summaryOf(tree)), 'Showing 11–11 of 11')
+  assert.equal(textOf(pageOf(tree)), 'Page 2 of 2')
+  assert.equal(rowsOf(tree).length, 1)
+  assert.equal(rowsOf(tree)[0].props['data-word-index'], 28)
+  assert.equal(inputsOf(tree)[0].props.value, 'secret-29')
+  assert.equal(nextOf(tree).props.disabled, true)
+
+  // Adding from a filtered page clears the filter and shows the new blank row.
+  const addWord = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && textOf(node) === 'Add word')
+  assert.ok(addWord)
+  addWord.props.onClick()
+  tree = h.renderCard()
+  assert.equal(searchOf(tree).props.value, '')
+  assert.equal(clearOf(tree), undefined)
+  assert.equal(rowsOf(tree).length, 1)
+  assert.equal(rowsOf(tree)[0].props['data-word-index'], 30)
+  assert.equal(inputsOf(tree)[0].props.value, '')
+  assert.equal(textOf(summaryOf(tree)), 'Showing 31–31 of 31')
+  assert.equal(textOf(pageOf(tree)), 'Page 4 of 4')
+  assert.equal(prevOf(tree).props.disabled, false)
+  assert.equal(nextOf(tree).props.disabled, true)
+})
+
+test('removing filtered words and resetting or importing clears search and pagination', async () => {
+  const words = Array.from({ length: 12 }, (_, index) => `item-${String(index + 1).padStart(2, '0')}`)
+  const h = mountClient({
+    value: { ...DEFAULT_VALUE, sensitiveWords: words, rules: [] },
+    user: { sensitiveWords: words },
+  })
+  let tree = h.renderCard()
+  const wordsFieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'sensitiveWords')
+  const wordsWrapperOf = current => find(current, node => node.props?.['data-dsh-filterer-words'] === '1')
+  const searchOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-search'] === '1')
+  const rowsOf = current => collect(wordsFieldOf(current), node => typeof node.props?.['data-word-index'] === 'number')
+  const inputsOf = current => collect(wordsFieldOf(current), node => node.type === h.primitives.Input && node.props.className === 'dsh-filterer-list-control')
+  const summaryOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-summary'] === '1')
+  const pageOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-page'] === '1')
+  const pagerOf = current => find(wordsFieldOf(current), node => node.props?.['data-dsh-filterer-words-pager'] === '1')
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  searchOf(tree).props.onChange({ target: { value: 'item-1' } })
+  tree = h.renderCard()
+  same(rowsOf(tree).map(node => node.props['data-word-index']), [9, 10, 11])
+  same(inputsOf(tree).map(node => node.props.value), ['item-10', 'item-11', 'item-12'])
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–3 of 3')
+  assert.equal(pagerOf(tree), undefined)
+
+  // Removing from a filtered view deletes the real row, not the displayed slot.
+  const removeTen = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && node.props['aria-label'] === 'Remove word 10')
+  assert.ok(removeTen)
+  removeTen.props.onClick()
+  tree = h.renderCard()
+  same(rowsOf(tree).map(node => node.props['data-word-index']), [9, 10])
+  same(inputsOf(tree).map(node => node.props.value), ['item-11', 'item-12'])
+  wordsWrapperOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['sensitiveWords', ['item-01', 'item-02', 'item-03', 'item-04', 'item-05', 'item-06', 'item-07', 'item-08', 'item-09', 'item-11', 'item-12']])
+
+  // Reset clears the search and page state along with the user layer.
+  const resetWords = find(wordsFieldOf(tree), node => node.type === h.primitives.Button && textOf(node) === 'Reset to default')
+  assert.ok(resetWords)
+  resetWords.props.onClick()
+  await flush()
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['sensitiveWords'] }], 3])
+  tree = h.renderCard()
+  assert.equal(searchOf(tree).props.value, '')
+  assert.equal(pagerOf(tree), undefined)
+  assert.equal(rowsOf(tree).length, 1)
+  same(inputsOf(tree).map(node => node.props.value), [''])
+
+  // Import also clears an active search and returns to the first page.
+  searchOf(tree).props.onChange({ target: { value: 'item' } })
+  tree = h.renderCard()
+  assert.equal(rowsOf(tree).length, 0)
+  const importedWords = Array.from({ length: 12 }, (_, index) => `imported-${String(index + 1).padStart(2, '0')}`)
+  const payload = { format: 'dsh-filterer', version: 1, sensitiveWords: importedWords, exampleRule: false, rules: [] }
+  const importInput = find(tree, node => node.props?.['data-dsh-filterer-import-input'] === '1')
+  importInput.props.onChange({
+    target: {
+      files: [{ size: 1000, text: async () => JSON.stringify(payload) }],
+      value: '',
+    },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  tree = h.renderCard()
+  const confirm = find(tree, node => node.props?.['data-dsh-filterer-import-confirm'] === '1')
+  assert.ok(confirm)
+  const confirmButton = find(confirm, node => node.type === h.primitives.Button && textOf(node) === 'Replace and import')
+  assert.ok(confirmButton)
+  confirmButton.props.onClick()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  tree = h.renderCard()
+  assert.equal(searchOf(tree).props.value, '')
+  assert.equal(rowsOf(tree).length, 10)
+  assert.equal(rowsOf(tree)[0].props['data-word-index'], 0)
+  same(inputsOf(tree).map(node => node.props.value), importedWords.slice(0, 10))
+  assert.equal(textOf(summaryOf(tree)), 'Showing 1–10 of 12')
+  assert.equal(textOf(pageOf(tree)), 'Page 1 of 2')
+  assert.ok(pagerOf(tree))
+})
+
 test('removed label and marker fields are not rendered', () => {
   const h = mountClient()
   const tree = h.renderCard()
@@ -798,6 +1154,11 @@ test('export downloads sensitive words and rules as JSON', async () => {
     },
   })
   let tree = h.renderCard()
+  const search = find(tree, node => node.props?.['data-dsh-filterer-words-search'] === '1')
+  assert.ok(search)
+  search.props.onChange({ target: { value: 'internal' } })
+  tree = h.renderCard()
+  assert.equal(collect(tree, node => typeof node.props?.['data-word-index'] === 'number').length, 1)
   const exportButton = find(tree, node => node.type === h.primitives.Button && textOf(node) === 'Export')
   assert.ok(exportButton)
   const originalCreate = URL.createObjectURL
@@ -921,7 +1282,7 @@ test('import replaces sensitive words and rules after confirmation', async () =>
   ], 7])
   tree = h.renderCard()
   const wordsField = find(tree, node => node.props?.['data-dsh-filterer-words'] === '1')
-  const words = collect(wordsField, node => node.type === h.primitives.Input).map(node => node.props.value)
+  const words = collect(wordsField, node => node.type === h.primitives.Input && node.props.className === 'dsh-filterer-list-control').map(node => node.props.value)
   same(words, ['Alpha', 'Beta'])
   assert.ok(textOf(tree).includes('Sensitive words and rules imported.'))
 })

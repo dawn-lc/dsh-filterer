@@ -47,6 +47,13 @@ const EN: Record<string, string> = {
   'field.sensitiveWords.help': 'One word per field. They are replaced wherever they occur in a request content field; changes save automatically.',
   'field.sensitiveWords.add': 'Add word',
   'field.sensitiveWords.remove': 'Remove word',
+  'field.sensitiveWords.search': 'Search sensitive words',
+  'field.sensitiveWords.clearSearch': 'Clear search',
+  'field.sensitiveWords.noMatch': 'No sensitive words match this search.',
+  'field.sensitiveWords.range': 'Showing {start}–{end} of {total}',
+  'field.sensitiveWords.page': 'Page {page} of {pages}',
+  'field.sensitiveWords.previous': 'Previous page',
+  'field.sensitiveWords.next': 'Next page',
   'field.persist.label': 'Persist mappings and switches',
   'field.persist.help': 'Keep the vault and session/workspace overrides across restarts. Changing this restarts the plugin.',
   'field.registerCommand.label': 'Register /filter command',
@@ -159,6 +166,13 @@ const ZH: Record<string, string> = {
   'field.sensitiveWords.help': '每项一个词；会在所有请求内容字段中替换；修改会自动保存。',
   'field.sensitiveWords.add': '添加敏感词',
   'field.sensitiveWords.remove': '删除敏感词',
+  'field.sensitiveWords.search': '搜索敏感词',
+  'field.sensitiveWords.clearSearch': '清除搜索',
+  'field.sensitiveWords.noMatch': '没有匹配该搜索的敏感词。',
+  'field.sensitiveWords.range': '显示第 {start}–{end} 项，共 {total} 项',
+  'field.sensitiveWords.page': '第 {page} / {pages} 页',
+  'field.sensitiveWords.previous': '上一页',
+  'field.sensitiveWords.next': '下一页',
   'field.persist.label': '持久化映射与开关',
   'field.persist.help': '跨重启保留映射表和会话/工作区覆盖。修改后会重启插件。',
   'field.registerCommand.label': '注册 /filter 命令',
@@ -370,6 +384,8 @@ const CSS = [
   '.dsh-filterer-stack{display:flex;flex-direction:column;gap:6px}',
   '.dsh-filterer-list-row{display:flex;align-items:center;gap:8px}',
   '.dsh-filterer-list-control{flex:1 1 auto;min-width:0}',
+  '.dsh-filterer-words-search{flex:1 1 220px;min-width:0;max-width:360px}',
+  '.dsh-filterer-words-pager{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}',
   '.dsh-filterer-flags-width{flex:none;width:72px}',
   '.dsh-filterer-short-width{flex:none;width:104px}',
   '.dsh-filterer-field-row{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 12px;align-items:start}',
@@ -435,6 +451,56 @@ function normalizeWords(rows: readonly string[]): string[] {
 
 function wordsKey(rows: readonly string[]): string {
   return normalizeWords(rows).join('\n')
+}
+
+const WORDS_PAGE_SIZE = 10
+
+interface WordsPageItem {
+  index: number
+  word: string
+}
+
+interface WordsPageView {
+  items: WordsPageItem[]
+  page: number
+  pageCount: number
+  total: number
+  start: number
+  end: number
+}
+
+/**
+ * Filter draft rows by a trimmed, case-insensitive substring and slice the
+ * matches into one page. Item indices always refer to the full draft list so
+ * edits and removals from a filtered or paged view hit the correct row.
+ */
+function wordsPageView(
+  rows: readonly string[],
+  query: string,
+  page: number,
+  pageSize: number,
+  pinnedIndex: number | null = null,
+): WordsPageView {
+  const needle = query.trim().toLowerCase()
+  const pinned = pinnedIndex !== null && pinnedIndex >= 0 && pinnedIndex < rows.length ? pinnedIndex : null
+  const matching: number[] = []
+  for (let index = 0; index < rows.length; index += 1) {
+    const word = rows[index] ?? ''
+    if (needle === '' || word.toLowerCase().includes(needle) || index === pinned) matching.push(index)
+  }
+  const total = matching.length
+  const pageCount = total === 0 ? 0 : Math.ceil(total / pageSize)
+  const safePage = pageCount === 0 ? 0 : Math.min(Math.max(0, Math.floor(page)), pageCount - 1)
+  const offset = safePage * pageSize
+  const items = matching.slice(offset, offset + pageSize).map(index => ({ index, word: rows[index] ?? '' }))
+  return {
+    items,
+    page: safePage,
+    pageCount,
+    total,
+    start: total === 0 ? 0 : offset + 1,
+    end: total === 0 ? 0 : offset + items.length,
+  }
 }
 
 function layerField(layer: unknown, field: string): unknown {
@@ -914,16 +980,45 @@ window.__ModuleLoader__.load({
       t: Translate
       baseId: string
       rows: string[]
+      query: string
+      page: number
       overridden: boolean
       disabled: boolean
+      onQueryChange: (value: string) => void
+      onPageChange: (page: number) => void
       onEdit: (index: number, value: string) => void
       onRemove: (index: number) => void
       onAdd: () => void
       onReset: () => void
     }): ReactTypes.ReactElement {
-      const { t, baseId, rows, overridden, disabled, onEdit, onRemove, onAdd, onReset } = props
+      const {
+        t, baseId, rows, query, page, overridden, disabled,
+        onQueryChange, onPageChange, onEdit, onRemove, onAdd, onReset,
+      } = props
+      const [pinnedIndex, setPinnedIndex] = useState<number | null>(null)
+      const updateQuery = (value: string): void => {
+        setPinnedIndex(null)
+        onQueryChange(value)
+      }
+      const changePage = (next: number): void => {
+        setPinnedIndex(null)
+        onPageChange(next)
+      }
       const helpId = `${baseId}-words-help`
-      return h('div', { className: 'dsh-filterer-field', 'data-dsh-filterer-field': 'sensitiveWords' },
+      const searchId = `${baseId}-words-search`
+      const view = wordsPageView(rows, query, page, WORDS_PAGE_SIZE, pinnedIndex)
+      const searching = query.trim() !== ''
+      const showSummary = view.total > 0 && (searching || view.total > WORDS_PAGE_SIZE)
+      return h('div', {
+        className: 'dsh-filterer-field',
+        'data-dsh-filterer-field': 'sensitiveWords',
+        onBlur: (event: ReactTypes.FocusEvent) => {
+          const related = event?.relatedTarget as Node | null | undefined
+          if (related !== null && related !== undefined
+            && typeof event?.currentTarget?.contains === 'function' && event.currentTarget.contains(related)) return
+          setPinnedIndex(null)
+        },
+      },
         h('div', { className: 'dsh-filterer-field-head' },
           h('span', { id: `${baseId}-words-label`, className: 'dsh-filterer-label' }, t('field.sensitiveWords.label')),
           overridden ? h(Tag, { tone: 'neutral' }, t('settings.overridden')) : null,
@@ -932,7 +1027,50 @@ window.__ModuleLoader__.load({
             : null,
         ),
         h('p', { id: helpId, className: 'dsh-filterer-help' }, t('field.sensitiveWords.help')),
-        rows.map((word, index) => h('div', { key: index, className: 'dsh-filterer-list-row', 'data-word-index': index },
+        h('div', { className: 'dsh-filterer-inline', 'data-dsh-filterer-words-tools': '1' },
+          h(Input, {
+            id: searchId,
+            className: 'dsh-filterer-words-search',
+            type: 'search',
+            value: query,
+            placeholder: t('field.sensitiveWords.search'),
+            disabled,
+            spellCheck: false,
+            autoComplete: 'off',
+            'aria-label': t('field.sensitiveWords.search'),
+            'aria-describedby': helpId,
+            'data-dsh-filterer-words-search': '1',
+            onChange: (event: ReactTypes.ChangeEvent<HTMLInputElement>) => updateQuery(event.target.value),
+            onKeyDown: (event: ReactTypes.KeyboardEvent<HTMLInputElement>) => {
+              if (event.key === 'Escape' && query !== '') {
+                event.preventDefault()
+                updateQuery('')
+              }
+            },
+          }),
+          query !== ''
+            ? h(Button, {
+                variant: 'ghost',
+                size: 'sm',
+                disabled,
+                'data-dsh-filterer-words-clear': '1',
+                onClick: () => updateQuery(''),
+              }, t('field.sensitiveWords.clearSearch'))
+            : null,
+          showSummary
+            ? h('span', {
+                className: 'dsh-filterer-help',
+                'aria-live': 'polite',
+                'data-dsh-filterer-words-summary': '1',
+              }, t('field.sensitiveWords.range', { start: view.start, end: view.end, total: view.total }))
+            : null,
+        ),
+        view.items.map(({ index, word }) => h('div', {
+          key: index,
+          className: 'dsh-filterer-list-row',
+          'data-word-index': index,
+          onFocus: () => setPinnedIndex(index),
+        },
           h(Input, {
             className: 'dsh-filterer-list-control',
             value: word,
@@ -953,17 +1091,44 @@ window.__ModuleLoader__.load({
                 'aria-label': `${t('field.sensitiveWords.remove')} ${index + 1}`,
                 title: t('field.sensitiveWords.remove'),
                 disabled,
-                onClick: () => onRemove(index),
+                onClick: () => { setPinnedIndex(null); onRemove(index) },
               })
             : null,
         )),
-        h(Button, {
-          variant: 'outline',
-          size: 'sm',
-          icon: h(IconPlusOutlineRegular),
-          disabled,
-          onClick: onAdd,
-        }, t('field.sensitiveWords.add')),
+        view.total === 0
+          ? h('p', { className: 'dsh-filterer-help', 'data-dsh-filterer-words-empty': '1' }, t('field.sensitiveWords.noMatch'))
+          : null,
+        h('div', { className: 'dsh-filterer-inline', 'data-dsh-filterer-words-foot': '1' },
+          h(Button, {
+            variant: 'outline',
+            size: 'sm',
+            icon: h(IconPlusOutlineRegular),
+            disabled,
+            onClick: () => { setPinnedIndex(null); onAdd() },
+          }, t('field.sensitiveWords.add')),
+          view.pageCount > 1
+            ? h('div', { className: 'dsh-filterer-words-pager', 'data-dsh-filterer-words-pager': '1' },
+              h(Button, {
+                variant: 'outline',
+                size: 'sm',
+                disabled: disabled || view.page <= 0,
+                title: t('field.sensitiveWords.previous'),
+                'data-dsh-filterer-words-prev': '1',
+                onClick: () => changePage(view.page - 1),
+              }, t('field.sensitiveWords.previous')),
+              h('span', { className: 'dsh-filterer-help', 'data-dsh-filterer-words-page': '1' },
+                t('field.sensitiveWords.page', { page: view.page + 1, pages: view.pageCount })),
+              h(Button, {
+                variant: 'outline',
+                size: 'sm',
+                disabled: disabled || view.page >= view.pageCount - 1,
+                title: t('field.sensitiveWords.next'),
+                'data-dsh-filterer-words-next': '1',
+                onClick: () => changePage(view.page + 1),
+              }, t('field.sensitiveWords.next')),
+            )
+            : null,
+        ),
       )
     }
 
@@ -1326,6 +1491,8 @@ window.__ModuleLoader__.load({
       const savedWordsKey = config.sensitiveWords.join('\n')
       const savedRulesSignature = JSON.stringify({ rules: config.rules, exampleRule: config.exampleRule })
       const [wordsRows, setWordsRows] = useState<string[]>(() => wordsFromConfig(config.sensitiveWords))
+      const [wordsQuery, setWordsQuery] = useState('')
+      const [wordsPage, setWordsPage] = useState(0)
       const [guidanceDraft, setGuidanceDraft] = useState(() => effectiveGuidanceText(config.guidanceText))
       const [vaultDraft, setVaultDraft] = useState(config.vaultPath)
       const [stateDraft, setStateDraft] = useState(config.statePath)
@@ -1512,6 +1679,8 @@ window.__ModuleLoader__.load({
         if (!writable) return
         setAutoBusy('sensitiveWords')
         setFeedback(null)
+        setWordsQuery('')
+        setWordsPage(0)
         const base = snapshot?.base
         const baseWordsValue = baseWords(base)
         setWordsRows(wordsFromConfig(baseWordsValue))
@@ -1705,6 +1874,8 @@ window.__ModuleLoader__.load({
           }
           if (accepted) {
             setWordsRows(wordsFromConfig(payload.sensitiveWords))
+            setWordsQuery('')
+            setWordsPage(0)
             setRuleDrafts(rulesToDrafts(payload.rules, exampleRule))
             setRulesDirty(false)
             setRuleErrors({})
@@ -1749,6 +1920,8 @@ window.__ModuleLoader__.load({
       }
       const addWord = (): void => {
         setWordsRows(previous => [...previous, ''])
+        setWordsQuery('')
+        setWordsPage(Math.floor(wordsRows.length / WORDS_PAGE_SIZE))
         setFeedback(null)
       }
       const removeWord = (index: number): void => {
@@ -1835,7 +2008,10 @@ window.__ModuleLoader__.load({
             }
           },
         }, h(WordsField, {
-          t, baseId, rows: wordsRows, overridden: overriddenWords, disabled: controlsDisabled,
+          t, baseId, rows: wordsRows, query: wordsQuery, page: wordsPage,
+          overridden: overriddenWords, disabled: controlsDisabled,
+          onQueryChange: (value: string) => { setWordsQuery(value); setWordsPage(0) },
+          onPageChange: (page: number) => { setWordsPage(page) },
           onEdit: editWord, onRemove: removeWord, onAdd: addWord,
           onReset: () => { void resetWords() },
         })),
