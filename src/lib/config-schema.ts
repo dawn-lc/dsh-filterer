@@ -111,6 +111,14 @@ function createConfigSchema(z: SchemasteryFactory): unknown {
       z.array(z.any()).default([]),
       'Custom regex rules: objects with id, enabled, pattern and optional name, flags, group, priority, exclude.',
     ),
+    discoveryEnabled: live(
+      z.boolean().default(true),
+      'When xAI is connected and a model request triggers a content-safety refusal, send the redacted request to Grok and add the keywords it returns to sensitiveWords. Disable to turn discovery off.',
+    ),
+    discoveredWords: live(
+      z.array(z.string()).default([]),
+      'Sensitive words discovered by the xAI Grok review flow, recorded separately for later human review.',
+    ),
     persist: z.boolean().default(true)
       .description('Persist token mappings and session/workspace overrides. Changing this restarts the plugin.'),
     vaultPath: z.string().default('')

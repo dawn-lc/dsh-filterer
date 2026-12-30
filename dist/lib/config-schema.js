@@ -66,6 +66,14 @@ function createConfigSchema(z2) {
       z2.array(z2.any()).default([]),
       "Custom regex rules: objects with id, enabled, pattern and optional name, flags, group, priority, exclude."
     ),
+    discoveryEnabled: live(
+      z2.boolean().default(true),
+      "When xAI is connected and a model request triggers a content-safety refusal, send the redacted request to Grok and add the keywords it returns to sensitiveWords. Disable to turn discovery off."
+    ),
+    discoveredWords: live(
+      z2.array(z2.string()).default([]),
+      "Sensitive words discovered by the xAI Grok review flow, recorded separately for later human review."
+    ),
     persist: z2.boolean().default(true).description("Persist token mappings and session/workspace overrides. Changing this restarts the plugin."),
     vaultPath: z2.string().default("").description("Vault file path. Empty uses the profile data directory. Changing this restarts the plugin."),
     statePath: z2.string().default("").description("Toggle state file path. Empty uses the profile data directory. Changing this restarts the plugin."),

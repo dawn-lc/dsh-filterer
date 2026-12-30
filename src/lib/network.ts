@@ -1,5 +1,6 @@
 import type { SensitiveFilterEngine } from './engine.js'
 import { memoSignature } from './memo.js'
+import { isDiscoveryCall, refusalDetailFromChunk, refusalDetailFromError } from './refusal.js'
 import { errorMessage, isPlainObject } from './util.js'
 import { DEFAULT_SESSION_KEY } from './vault.js'
 
@@ -474,6 +475,59 @@ export async function* restoreStream(source: AsyncIterable<unknown>, engine: Sen
 
 const ADAPTER_ORIGINAL = Symbol('dsh-filterer.adapter-original')
 
+/** Optional response observer used by the xAI auto-discovery module. */
+export interface TransportObserver {
+  /** Whether a request's response should be checked for a content-safety refusal. */
+  shouldObserve(options: unknown): boolean
+  /**
+   * Called at most once for a stream that reports a content-safety refusal.
+   * Must return quickly and must not throw; it is invoked from the response path.
+   */
+  onRefusal(options: unknown, sessionKey: string, detail: string): void
+}
+
+function notifyRefusal(
+  observer: TransportObserver,
+  options: unknown,
+  sessionKey: string,
+  detail: string | undefined,
+): void {
+  if (detail === undefined) return
+  try {
+    observer.onRefusal(options, sessionKey, detail)
+  } catch {
+    // Observing a refusal must never alter or break the model call.
+  }
+}
+
+/**
+ * Pass chunks through unchanged while watching for a terminal content-safety
+ * refusal. An adapter that throws a refusal error instead of yielding a
+ * finish chunk is also observed.
+ */
+async function* observeRefusals(
+  source: AsyncIterable<unknown>,
+  options: unknown,
+  sessionKey: string,
+  observer: TransportObserver,
+): AsyncGenerator<unknown> {
+  let notified = false
+  const notify = (detail: string | undefined): void => {
+    if (notified || detail === undefined) return
+    notified = true
+    notifyRefusal(observer, options, sessionKey, detail)
+  }
+  try {
+    for await (const chunk of source) {
+      notify(refusalDetailFromChunk(chunk))
+      yield chunk
+    }
+  } catch (error) {
+    notify(refusalDetailFromError(error))
+    throw error
+  }
+}
+
 function rawService(service: any): any {
   return service?.[Symbol.for('cordis.original')] ?? service
 }
@@ -491,6 +545,7 @@ export function installLlmTransportProxy(
   getEngine: () => SensitiveFilterEngine,
   shouldFilter: (options: unknown) => boolean,
   sessionKeyOf: (options: unknown) => string = () => DEFAULT_SESSION_KEY,
+  observer?: TransportObserver,
 ): () => void {
   const raw = rawService(ctx.llm)
   const adapters = raw?.adapters
@@ -499,27 +554,66 @@ export function installLlmTransportProxy(
   }
   const wrappers = new Map<any, any>()
 
+  /**
+   * Wrap one adapter stream entry point: redact/restore when the session is
+   * filtered, and optionally observe the response for content-safety refusals.
+   * The plugin's own Grok review call is passed through untouched.
+   */
+  const createStream = (run: (options: unknown) => any): ((options: unknown) => any) => {
+    return function stream(options: unknown): any {
+      if (isDiscoveryCall(options)) return run(options)
+      const filtering = shouldFilter(options)
+      let observing = false
+      if (observer !== undefined) {
+        try {
+          observing = observer.shouldObserve(options) === true
+        } catch {
+          observing = false
+        }
+      }
+      if (!filtering && !observing) return run(options)
+
+      if (filtering) {
+        const engine = getEngine()
+        const sessionKey = sessionKeyOf(options)
+        let source: any
+        try {
+          source = restoreStream(run(redactRequest(options, engine, sessionKey)), engine, sessionKey)
+        } catch (error) {
+          notifyRefusal(observer as TransportObserver, options, sessionKey, refusalDetailFromError(error))
+          throw error
+        }
+        return observing ? observeRefusals(source, options, sessionKey, observer as TransportObserver) : source
+      }
+
+      let sessionKey = DEFAULT_SESSION_KEY
+      try {
+        sessionKey = sessionKeyOf(options)
+      } catch {
+        // Observation only: a missing session identity must not break the call.
+      }
+      let source: any
+      try {
+        source = run(options)
+      } catch (error) {
+        notifyRefusal(observer as TransportObserver, options, sessionKey, refusalDetailFromError(error))
+        throw error
+      }
+      return observeRefusals(source, options, sessionKey, observer as TransportObserver)
+    }
+  }
+
   const wrapAdapter = (adapter: any): any => {
     if (adapter === null || (typeof adapter !== 'object' && typeof adapter !== 'function')) return adapter
     if (wrappers.has(adapter)) return adapter
     const original = adapter[ADAPTER_ORIGINAL] ?? adapter
-    const wrappedStream = function stream(options: unknown): any {
-      if (!shouldFilter(options)) return original.stream(options)
-      const engine = getEngine()
-      const sessionKey = sessionKeyOf(options)
-      return restoreStream(original.stream(redactRequest(options, engine, sessionKey)), engine, sessionKey)
-    }
+    const wrappedStream = createStream(options => original.stream(options))
     const wrappedPrepareCall = async function prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<any> {
       const prepared = await original.prepareCall(provider, model, signal)
       if (!prepared || typeof prepared.stream !== 'function') return prepared
       return {
         ...prepared,
-        stream(options: unknown): any {
-          if (!shouldFilter(options)) return prepared.stream(options)
-          const engine = getEngine()
-          const sessionKey = sessionKeyOf(options)
-          return restoreStream(prepared.stream(redactRequest(options, engine, sessionKey)), engine, sessionKey)
-        },
+        stream: createStream(options => prepared.stream(options)),
       }
     }
     const proxy = new Proxy(original, {

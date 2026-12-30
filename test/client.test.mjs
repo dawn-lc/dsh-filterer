@@ -95,6 +95,7 @@ const LAYOUT_CLASSES = [
   'dsh-filterer-stack',
   'dsh-filterer-list-row',
   'dsh-filterer-list-control',
+  'dsh-filterer-discovered-word',
   'dsh-filterer-words-search',
   'dsh-filterer-words-pager',
   'dsh-filterer-flags-width',
@@ -163,6 +164,8 @@ const DEFAULT_VALUE = {
   caseSensitive: true,
   sensitiveWords: ['SECRET'],
   rules: [{ name: 'emp', pattern: 'EMP-\\d+', flags: 'g' }],
+  discoveryEnabled: true,
+  discoveredWords: [],
   persist: true,
   vaultPath: '',
   statePath: '',
@@ -435,7 +438,7 @@ test('toggles save through configForms.set and report save feedback', async () =
   assert.ok(textOf(tree).includes('Rules are applied to every non-structural field of a model request; only text matched by a rule is replaced.'))
 
   const groups = collect(tree, node => typeof node.props?.['data-dsh-filterer-group'] === 'string')
-  assert.equal(groups.map(node => node.props['data-dsh-filterer-group']).join(','), 'general,rules,guidance,storage')
+  assert.equal(groups.map(node => node.props['data-dsh-filterer-group']).join(','), 'general,rules,discovery,guidance,storage')
   for (const group of groups) {
     const key = group.props['data-dsh-filterer-group']
     assert.equal(group.props.role, 'group')
@@ -478,6 +481,94 @@ test('toggles save through configForms.set and report save feedback', async () =
   tree = h.renderCard()
   assert.equal(status().props.role, 'alert')
   assert.equal(textOf(status()), 'Save failed. Check the values and try again.')
+})
+
+test('auto-discovery switch saves and discovered words are reviewed in their own slot', async () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      sensitiveWords: ['SECRET', 'Alice Smith', '42 Main Street'],
+      discoveredWords: ['Alice Smith', '42 Main Street'],
+    },
+  })
+  const flush = async () => {
+    for (let index = 0; index < 5; index += 1) await Promise.resolve()
+  }
+  let tree = h.renderCard()
+  const groupOf = current => find(current, node => node.props?.['data-dsh-filterer-group'] === 'discovery')
+  const fieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'discoveredWords')
+  const rowsOf = current => collect(fieldOf(current), node => typeof node.props?.['data-discovered-index'] === 'number')
+
+  const discovery = groupOf(tree)
+  assert.ok(discovery)
+  assert.equal(textOf(find(discovery, node => node.type === 'h3')), 'Auto-discovery')
+  const toggle = find(discovery, node => node.type === h.primitives.Switch)
+  assert.ok(toggle)
+  assert.equal(toggle.props.label, 'Auto-discover words with xAI Grok')
+  assert.equal(toggle.props.checked, true)
+  assert.equal(toggle.props.disabled, false)
+  assert.ok(textOf(discovery).includes('the request is redacted with the current rules and sent to Grok'))
+  toggle.props.onChange(false)
+  await flush()
+  same(h.calls.at(-1), ['discoveryEnabled', false])
+  tree = h.renderCard()
+  assert.equal(textOf(find(tree, node => node.props?.['data-dsh-filterer-status'] === '1')), 'Saved.')
+
+  assert.ok(textOf(fieldOf(tree)).includes('Removing a record only clears this review slot'))
+  same(rowsOf(tree).map(node => node.props['data-discovered-index']), [0, 1])
+  same(rowsOf(tree).map(node => textOf(node.children[0])), ['Alice Smith', '42 Main Street'])
+  assert.equal(textOf(find(fieldOf(tree), node => node.type === h.primitives.Tag)), 'Records: 2')
+  const removeButtons = collect(fieldOf(tree), node => node.type === h.primitives.Button && node.props?.['data-dsh-filterer-discovered-remove'] !== undefined)
+  same(removeButtons.map(node => textOf(node)), ['Remove record', 'Remove record'])
+  assert.equal(removeButtons[0].props['aria-label'], 'Remove discovered word record 1')
+  removeButtons[0].props.onClick()
+  await flush()
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['discoveredWords', '0'] }], 3])
+
+  // The accepted snapshot now contains one record; clearing writes an empty list.
+  h.snapshot.value = { ...h.snapshot.value, discoveredWords: ['42 Main Street'] }
+  tree = h.renderCard()
+  assert.equal(rowsOf(tree).length, 1)
+  assert.equal(textOf(find(fieldOf(tree), node => node.type === h.primitives.Tag)), 'Records: 1')
+  const clear = find(fieldOf(tree), node => node.props?.['data-dsh-filterer-discovered-clear'] === '1')
+  assert.equal(textOf(clear), 'Clear records')
+  assert.equal(clear.props.disabled, false)
+  clear.props.onClick()
+  await flush()
+  same(h.mutations.at(-1), [[{ op: 'set', path: ['discoveredWords'], value: [] }], 3])
+
+  // Fallback for a form handle without mutate: write the whole list with set.
+  h.form.mutate = undefined
+  h.snapshot.value = { ...h.snapshot.value, discoveredWords: ['Alice Smith', '42 Main Street'] }
+  tree = h.renderCard()
+  find(fieldOf(tree), node => node.props?.['data-dsh-filterer-discovered-remove'] === 1).props.onClick()
+  await flush()
+  same(h.calls.at(-1), ['discoveredWords', ['Alice Smith']])
+})
+
+test('the auto-discovery slot shows an empty state and locks all controls when read-only', () => {
+  const empty = mountClient({ value: { ...DEFAULT_VALUE, discoveredWords: [] } })
+  let tree = empty.renderCard()
+  const fieldOf = (h, current) => find(current, node => node.props?.['data-dsh-filterer-field'] === 'discoveredWords')
+  assert.ok(find(fieldOf(empty, tree), node => node.props?.['data-dsh-filterer-discovered-empty'] === '1'))
+  assert.equal(textOf(find(fieldOf(empty, tree), node => node.props?.['data-dsh-filterer-discovered-empty'] === '1')), 'No auto-discovered words yet.')
+  assert.equal(find(fieldOf(empty, tree), node => node.props?.['data-dsh-filterer-discovered-clear'] === '1').props.disabled, true)
+
+  const locked = mountClient({
+    writable: false,
+    value: { ...DEFAULT_VALUE, discoveredWords: ['Alice Smith'] },
+  })
+  tree = locked.renderCard()
+  const field = fieldOf(locked, tree)
+  assert.ok(field)
+  const buttons = collect(field, node => node.type === locked.primitives.Button)
+  assert.ok(buttons.length >= 2)
+  assert.ok(buttons.every(node => node.props.disabled === true))
+  const switches = collect(tree, node => node.type === locked.primitives.Switch)
+  assert.equal(switches.length, 8)
+  assert.ok(switches.every(node => node.props.disabled === true))
+  const inputs = collect(field, node => node.type === locked.primitives.Input)
+  assert.equal(inputs.length, 0, 'the review slot does not add editable inputs')
 })
 
 test('system prompt guidance can be edited, saved and restored to default', async () => {
@@ -559,7 +650,7 @@ test('loading, unavailable and read-only profiles render the primitive states', 
   assert.equal(find(tree, node => node.type === h.primitives.SettingsForm), undefined)
   assert.ok(textOf(tree).includes('This profile is read-only.'))
   const switches = collect(tree, node => node.type === h.primitives.Switch)
-  assert.equal(switches.length, 6)
+  assert.equal(switches.length, 7)
   assert.ok(switches.every(node => node.props.disabled === true))
   assert.equal(find(tree, node => node.type === h.primitives.InlineEditor), undefined)
   const readOnlyGuidance = find(tree, node => node.props?.['data-dsh-filterer-guidance-text'] === '1')

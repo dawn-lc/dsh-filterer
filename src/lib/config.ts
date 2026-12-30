@@ -26,6 +26,10 @@ export interface Config {
   caseSensitive: boolean
   sensitiveWords: string[]
   rules: NormalizedRule[]
+  /** Ask xAI Grok to extract missing sensitive words when a model request is refused by a content-safety filter. */
+  discoveryEnabled: boolean
+  /** Words added automatically by the xAI discovery flow, kept separately for later human review. */
+  discoveredWords: string[]
   persist: boolean
   vaultPath: string | undefined
   statePath: string | undefined
@@ -42,6 +46,8 @@ export const CONFIG_KEYS = [
   'caseSensitive',
   'sensitiveWords',
   'rules',
+  'discoveryEnabled',
+  'discoveredWords',
   'persist',
   'vaultPath',
   'statePath',
@@ -62,14 +68,14 @@ function readBoolean(raw: Record<string, unknown>, key: string, fallback: boolea
   return raw[key] as boolean
 }
 
-function normalizeWords(value: unknown): string[] {
+function normalizeWords(value: unknown, field = 'sensitiveWords'): string[] {
   if (value === undefined) return []
   const words = typeof value === 'string' ? [value] : value
-  if (!Array.isArray(words)) fail('sensitiveWords must be an array of strings')
+  if (!Array.isArray(words)) fail(`${field} must be an array of strings`)
   const seen = new Set<string>()
   for (const word of words) {
     if (typeof word !== 'string' || word.length === 0) {
-      fail('sensitiveWords must contain non-empty strings')
+      fail(`${field} must contain non-empty strings`)
     }
     seen.add(word)
   }
@@ -173,6 +179,11 @@ export function normalizeConfig(raw?: unknown): Config {
     caseSensitive: readBoolean(input, 'caseSensitive', true),
     sensitiveWords: normalizeWords(input.sensitiveWords),
     rules: normalizeRules(input.rules),
+    // Discovery is an opt-out feature: once xAI is connected, refusals are
+    // reviewed automatically. It only ever sends the already-redacted request
+    // view to xAI's Grok endpoint.
+    discoveryEnabled: readBoolean(input, 'discoveryEnabled', true),
+    discoveredWords: normalizeWords(input.discoveredWords, 'discoveredWords'),
     persist: readBoolean(input, 'persist', true),
     vaultPath: normalizeVaultPath(input.vaultPath),
     statePath: normalizeStatePath(input.statePath),

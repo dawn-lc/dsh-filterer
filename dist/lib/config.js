@@ -8,6 +8,8 @@ const CONFIG_KEYS = [
   "caseSensitive",
   "sensitiveWords",
   "rules",
+  "discoveryEnabled",
+  "discoveredWords",
   "persist",
   "vaultPath",
   "statePath",
@@ -23,14 +25,14 @@ function readBoolean(raw, key, fallback) {
   if (typeof raw[key] !== "boolean") fail(`${key} must be a boolean`);
   return raw[key];
 }
-function normalizeWords(value) {
+function normalizeWords(value, field = "sensitiveWords") {
   if (value === void 0) return [];
   const words = typeof value === "string" ? [value] : value;
-  if (!Array.isArray(words)) fail("sensitiveWords must be an array of strings");
+  if (!Array.isArray(words)) fail(`${field} must be an array of strings`);
   const seen = /* @__PURE__ */ new Set();
   for (const word of words) {
     if (typeof word !== "string" || word.length === 0) {
-      fail("sensitiveWords must contain non-empty strings");
+      fail(`${field} must contain non-empty strings`);
     }
     seen.add(word);
   }
@@ -119,6 +121,11 @@ function normalizeConfig(raw) {
     caseSensitive: readBoolean(input, "caseSensitive", true),
     sensitiveWords: normalizeWords(input.sensitiveWords),
     rules: normalizeRules(input.rules),
+    // Discovery is an opt-out feature: once xAI is connected, refusals are
+    // reviewed automatically. It only ever sends the already-redacted request
+    // view to xAI's Grok endpoint.
+    discoveryEnabled: readBoolean(input, "discoveryEnabled", true),
+    discoveredWords: normalizeWords(input.discoveredWords, "discoveredWords"),
     persist: readBoolean(input, "persist", true),
     vaultPath: normalizeVaultPath(input.vaultPath),
     statePath: normalizeStatePath(input.statePath),

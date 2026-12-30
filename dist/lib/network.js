@@ -1,4 +1,5 @@
 import { memoSignature } from "./memo.js";
+import { isDiscoveryCall, refusalDetailFromChunk, refusalDetailFromError } from "./refusal.js";
 import { errorMessage, isPlainObject } from "./util.js";
 import { DEFAULT_SESSION_KEY } from "./vault.js";
 function defineValue(target, key, value) {
@@ -384,37 +385,91 @@ async function* restoreStream(source, engine, sessionKey = DEFAULT_SESSION_KEY) 
   states.clear();
 }
 const ADAPTER_ORIGINAL = /* @__PURE__ */ Symbol("dsh-filterer.adapter-original");
+function notifyRefusal(observer, options, sessionKey, detail) {
+  if (detail === void 0) return;
+  try {
+    observer.onRefusal(options, sessionKey, detail);
+  } catch {
+  }
+}
+async function* observeRefusals(source, options, sessionKey, observer) {
+  let notified = false;
+  const notify = (detail) => {
+    if (notified || detail === void 0) return;
+    notified = true;
+    notifyRefusal(observer, options, sessionKey, detail);
+  };
+  try {
+    for await (const chunk of source) {
+      notify(refusalDetailFromChunk(chunk));
+      yield chunk;
+    }
+  } catch (error) {
+    notify(refusalDetailFromError(error));
+    throw error;
+  }
+}
 function rawService(service) {
   return service?.[/* @__PURE__ */ Symbol.for("cordis.original")] ?? service;
 }
-function installLlmTransportProxy(ctx, getEngine, shouldFilter, sessionKeyOf = () => DEFAULT_SESSION_KEY) {
+function installLlmTransportProxy(ctx, getEngine, shouldFilter, sessionKeyOf = () => DEFAULT_SESSION_KEY, observer) {
   const raw = rawService(ctx.llm);
   const adapters = raw?.adapters;
   if (!raw || !(adapters instanceof Map)) {
     throw new Error("dsh-filterer: the mounted llm service has no adapter registry");
   }
   const wrappers = /* @__PURE__ */ new Map();
+  const createStream = (run) => {
+    return function stream(options) {
+      if (isDiscoveryCall(options)) return run(options);
+      const filtering = shouldFilter(options);
+      let observing = false;
+      if (observer !== void 0) {
+        try {
+          observing = observer.shouldObserve(options) === true;
+        } catch {
+          observing = false;
+        }
+      }
+      if (!filtering && !observing) return run(options);
+      if (filtering) {
+        const engine = getEngine();
+        const sessionKey2 = sessionKeyOf(options);
+        let source2;
+        try {
+          source2 = restoreStream(run(redactRequest(options, engine, sessionKey2)), engine, sessionKey2);
+        } catch (error) {
+          notifyRefusal(observer, options, sessionKey2, refusalDetailFromError(error));
+          throw error;
+        }
+        return observing ? observeRefusals(source2, options, sessionKey2, observer) : source2;
+      }
+      let sessionKey = DEFAULT_SESSION_KEY;
+      try {
+        sessionKey = sessionKeyOf(options);
+      } catch {
+      }
+      let source;
+      try {
+        source = run(options);
+      } catch (error) {
+        notifyRefusal(observer, options, sessionKey, refusalDetailFromError(error));
+        throw error;
+      }
+      return observeRefusals(source, options, sessionKey, observer);
+    };
+  };
   const wrapAdapter = (adapter) => {
     if (adapter === null || typeof adapter !== "object" && typeof adapter !== "function") return adapter;
     if (wrappers.has(adapter)) return adapter;
     const original = adapter[ADAPTER_ORIGINAL] ?? adapter;
-    const wrappedStream = function stream(options) {
-      if (!shouldFilter(options)) return original.stream(options);
-      const engine = getEngine();
-      const sessionKey = sessionKeyOf(options);
-      return restoreStream(original.stream(redactRequest(options, engine, sessionKey)), engine, sessionKey);
-    };
+    const wrappedStream = createStream((options) => original.stream(options));
     const wrappedPrepareCall = async function prepareCall(provider, model, signal) {
       const prepared = await original.prepareCall(provider, model, signal);
       if (!prepared || typeof prepared.stream !== "function") return prepared;
       return {
         ...prepared,
-        stream(options) {
-          if (!shouldFilter(options)) return prepared.stream(options);
-          const engine = getEngine();
-          const sessionKey = sessionKeyOf(options);
-          return restoreStream(prepared.stream(redactRequest(options, engine, sessionKey)), engine, sessionKey);
-        }
+        stream: createStream((options) => prepared.stream(options))
       };
     };
     const proxy = new Proxy(original, {

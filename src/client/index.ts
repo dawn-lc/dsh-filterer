@@ -37,6 +37,7 @@ const EN: Record<string, string> = {
     'Rules are applied to every non-structural field of a model request; only text matched by a rule is replaced.',
   'group.general': 'General',
   'group.rules': 'Sensitive words and rules',
+  'group.discovery': 'Auto-discovery',
   'group.guidance': 'System prompt',
   'group.storage': 'Storage and integration',
   'field.enabled.label': 'Global default switch',
@@ -54,6 +55,15 @@ const EN: Record<string, string> = {
   'field.sensitiveWords.page': 'Page {page} of {pages}',
   'field.sensitiveWords.previous': 'Previous page',
   'field.sensitiveWords.next': 'Next page',
+  'field.discoveryEnabled.label': 'Auto-discover words with xAI Grok',
+  'field.discoveryEnabled.help': 'When xAI is connected and a model request triggers a content-safety refusal, the request is redacted with the current rules and sent to Grok, which is asked to ignore already-redacted IDs and return the keywords that should be redacted as JSON. New keywords are de-duplicated into the sensitive words list and recorded below for review. Turning this off stops the monitoring.',
+  'field.discoveredWords.label': 'Auto-discovered words for review',
+  'field.discoveredWords.help': 'Words added by the xAI discovery flow are recorded here separately so you can review them later. Removing a record only clears this review slot; it does not remove the word from the sensitive words list.',
+  'field.discoveredWords.empty': 'No auto-discovered words yet.',
+  'field.discoveredWords.count': 'Records: {count}',
+  'field.discoveredWords.remove': 'Remove record',
+  'field.discoveredWords.removeAria': 'Remove discovered word record {index}',
+  'field.discoveredWords.clear': 'Clear records',
   'field.persist.label': 'Persist mappings and switches',
   'field.persist.help': 'Keep the vault and session/workspace overrides across restarts. Changing this restarts the plugin.',
   'field.registerCommand.label': 'Register /filter command',
@@ -156,6 +166,7 @@ const ZH: Record<string, string> = {
     '规则会应用到模型请求中所有非结构化字段；只有规则命中的内容才会被替换。',
   'group.general': '常规',
   'group.rules': '敏感词与规则',
+  'group.discovery': '自动发现',
   'group.guidance': '系统提示词',
   'group.storage': '存储与集成',
   'field.enabled.label': '全局默认开关',
@@ -173,6 +184,15 @@ const ZH: Record<string, string> = {
   'field.sensitiveWords.page': '第 {page} / {pages} 页',
   'field.sensitiveWords.previous': '上一页',
   'field.sensitiveWords.next': '下一页',
+  'field.discoveryEnabled.label': '由 xAI Grok 自动发现敏感词',
+  'field.discoveryEnabled.help': '已接入 xAI 时，若模型请求触发内容安全拒答，会按当前脱敏方案脱敏该请求并发送给 Grok，要求它忽略已脱敏的 ID、以 JSON 返回应被脱敏的关键词。新关键词去重后加入敏感词列表，同时记录在下方槽位供人工核查。关闭后不再监测。',
+  'field.discoveredWords.label': '自动发现的敏感词（待人工核查）',
+  'field.discoveredWords.help': '由上述自动发现流程加入敏感词列表的词会单独记录在这里，便于后期人工核查。移除记录只会清空这个核查槽位，不会从敏感词列表中删除该词；如需停用，请在上方敏感词列表中删除。',
+  'field.discoveredWords.empty': '暂无自动发现的敏感词。',
+  'field.discoveredWords.count': '共 {count} 条',
+  'field.discoveredWords.remove': '移除记录',
+  'field.discoveredWords.removeAria': '移除第 {index} 条发现记录',
+  'field.discoveredWords.clear': '清空记录',
   'field.persist.label': '持久化映射与开关',
   'field.persist.help': '跨重启保留映射表和会话/工作区覆盖。修改后会重启插件。',
   'field.registerCommand.label': '注册 /filter 命令',
@@ -297,6 +317,8 @@ interface ClientConfig {
   caseSensitive: boolean
   sensitiveWords: string[]
   rules: unknown[]
+  discoveryEnabled: boolean
+  discoveredWords: string[]
   persist: boolean
   vaultPath: string
   statePath: string
@@ -305,7 +327,7 @@ interface ClientConfig {
   guidanceText: string
 }
 
-type BooleanKey = 'enabled' | 'caseSensitive' | 'persist' | 'registerCommand' | 'addGuidance'
+type BooleanKey = 'enabled' | 'caseSensitive' | 'discoveryEnabled' | 'persist' | 'registerCommand' | 'addGuidance'
 type RuleField = 'pattern' | 'flags' | 'group' | 'priority' | 'exclude'
 type RuleErrors = Record<string, string>
 type RuleFeedback = 'saved' | 'error' | null
@@ -384,6 +406,7 @@ const CSS = [
   '.dsh-filterer-stack{display:flex;flex-direction:column;gap:6px}',
   '.dsh-filterer-list-row{display:flex;align-items:center;gap:8px}',
   '.dsh-filterer-list-control{flex:1 1 auto;min-width:0}',
+  '.dsh-filterer-discovered-word{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}',
   '.dsh-filterer-words-search{flex:1 1 220px;min-width:0;max-width:360px}',
   '.dsh-filterer-words-pager{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}',
   '.dsh-filterer-flags-width{flex:none;width:72px}',
@@ -432,6 +455,10 @@ function normalizeConfigValue(value: unknown): ClientConfig {
       ? source.sensitiveWords.filter((word): word is string => typeof word === 'string')
       : [],
     rules: Array.isArray(source.rules) ? source.rules : [],
+    discoveryEnabled: bool('discoveryEnabled', true),
+    discoveredWords: Array.isArray(source.discoveredWords)
+      ? source.discoveredWords.filter((word): word is string => typeof word === 'string' && word.length > 0)
+      : [],
     persist: bool('persist', true),
     vaultPath: typeof source.vaultPath === 'string' ? source.vaultPath : '',
     statePath: typeof source.statePath === 'string' ? source.statePath : '',
@@ -1132,6 +1159,59 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function DiscoveredField(props: {
+      t: Translate
+      baseId: string
+      rows: readonly string[]
+      disabled: boolean
+      onRemove: (index: number) => void
+      onClear: () => void
+    }): ReactTypes.ReactElement {
+      const { t, baseId, rows, disabled, onRemove, onClear } = props
+      const labelId = `${baseId}-discovered-label`
+      const helpId = `${baseId}-discovered-help`
+      return h('div', { className: 'dsh-filterer-field', 'data-dsh-filterer-field': 'discoveredWords' },
+        h('div', { className: 'dsh-filterer-field-head' },
+          h('span', { id: labelId, className: 'dsh-filterer-label' }, t('field.discoveredWords.label')),
+          rows.length > 0 ? h(Tag, { tone: 'neutral' }, t('field.discoveredWords.count', { count: rows.length })) : null,
+          h('span', { className: 'dsh-filterer-grow', 'aria-hidden': 'true' }),
+          h(Button, {
+            variant: 'ghost',
+            size: 'sm',
+            disabled: disabled || rows.length === 0,
+            'data-dsh-filterer-discovered-clear': '1',
+            onClick: onClear,
+          }, t('field.discoveredWords.clear')),
+        ),
+        h('p', { id: helpId, className: 'dsh-filterer-help' }, t('field.discoveredWords.help')),
+        rows.length === 0
+          ? h('p', { className: 'dsh-filterer-help', 'data-dsh-filterer-discovered-empty': '1' }, t('field.discoveredWords.empty'))
+          : h('div', {
+              className: 'dsh-filterer-stack',
+              role: 'list',
+              'aria-labelledby': labelId,
+              'data-dsh-filterer-discovered-list': '1',
+            },
+              rows.map((word, index) => h('div', {
+                key: index,
+                className: 'dsh-filterer-list-row',
+                role: 'listitem',
+                'data-discovered-index': index,
+              },
+                h('span', { className: 'dsh-filterer-discovered-word' }, word),
+                h(Button, {
+                  variant: 'ghost',
+                  size: 'sm',
+                  disabled,
+                  'data-dsh-filterer-discovered-remove': index,
+                  'aria-label': t('field.discoveredWords.removeAria', { index: index + 1 }),
+                  onClick: () => onRemove(index),
+                }, t('field.discoveredWords.remove')),
+              )),
+            ),
+      )
+    }
+
     function RuleEditor(props: {
       t: Translate
       drafts: RuleDraft[]
@@ -1527,7 +1607,20 @@ window.__ModuleLoader__.load({
         const previous = wordsBaselineRef.current
         if (savedWordsKey === previous) return
         wordsBaselineRef.current = savedWordsKey
-        setWordsRows(current => wordsKey(current) === savedWordsKey ? wordsFromConfig(config.sensitiveWords) : current)
+        setWordsRows(current => {
+          const currentKey = wordsKey(current)
+          // No local edits: adopt the newly accepted list (for example words
+          // added by xAI discovery) or normalize this user's own just-saved edit.
+          if (currentKey === previous || currentKey === savedWordsKey) return wordsFromConfig(config.sensitiveWords)
+          // A dirty draft is kept, but words another writer added meanwhile are
+          // appended so the next autosave does not drop them.
+          const previousWords = new Set(previous.split('\n'))
+          const additions = config.sensitiveWords.filter(word => !previousWords.has(word))
+          if (additions.length === 0) return current
+          const present = new Set(normalizeWords(current))
+          const missing = additions.filter(word => !present.has(word))
+          return missing.length === 0 ? current : [...current, ...missing]
+        })
       }, [savedWordsKey])
 
       useEffect(() => {
@@ -1934,6 +2027,33 @@ window.__ModuleLoader__.load({
       }
       const commitWords = (): void => { void saveWords(wordsRows) }
       const overriddenWords = isOverridden(snapshot?.user, 'sensitiveWords')
+      const saveDiscovered = async (ops: readonly PathOp[], fallback: string[]): Promise<void> => {
+        if (!writable || pending !== null || autoBusy !== null) return
+        setAutoBusy('discoveredWords')
+        setFeedback(null)
+        try {
+          let accepted = false
+          if (typeof form.mutate === 'function') {
+            accepted = await form.mutate(ops, snapshot?.revision)
+          } else if (typeof form.set === 'function') {
+            accepted = await form.set('discoveredWords', fallback)
+          }
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setFeedback('error')
+        } finally {
+          setAutoBusy(current => current === 'discoveredWords' ? null : current)
+        }
+      }
+      const removeDiscovered = (index: number): void => {
+        if (index < 0 || index >= config.discoveredWords.length) return
+        const fallback = config.discoveredWords.filter((_, position) => position !== index)
+        void saveDiscovered([{ op: 'unset', path: ['discoveredWords', String(index)] }], fallback)
+      }
+      const clearDiscovered = (): void => {
+        if (config.discoveredWords.length === 0) return
+        void saveDiscovered([{ op: 'set', path: ['discoveredWords'], value: [] }], [])
+      }
 
       const general = h('div', { key: 'general', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('general'), 'data-dsh-filterer-group': 'general' },
         h('h3', { id: groupTitle('general'), className: 'dsh-filterer-title' }, t('group.general')),
@@ -2022,6 +2142,19 @@ window.__ModuleLoader__.load({
           caseSensitive: config.caseSensitive,
           onChange: editRule, onAdd: addRule, onRemove: removeRule, onMove: moveRule,
           onSave: () => { void saveRules() }, onReset: resetRules,
+        }),
+      )
+
+      const discoveryGroup = h('div', { key: 'discovery', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('discovery'), 'data-dsh-filterer-group': 'discovery' },
+        h('h3', { id: groupTitle('discovery'), className: 'dsh-filterer-title' }, t('group.discovery')),
+        h(SwitchRow, {
+          t, baseId, name: 'discoveryEnabled', labelKey: 'field.discoveryEnabled.label', helpKey: 'field.discoveryEnabled.help',
+          checked: config.discoveryEnabled, disabled: controlsDisabled, onChange: (next: boolean) => toggle('discoveryEnabled', next),
+        }),
+        h(DiscoveredField, {
+          t, baseId, rows: config.discoveredWords,
+          disabled: controlsDisabled || autoBusy !== null,
+          onRemove: removeDiscovered, onClear: clearDiscovered,
         }),
       )
 
@@ -2129,6 +2262,7 @@ window.__ModuleLoader__.load({
         h('p', { className: 'dsh-filterer-intro' }, t('intro')),
         general,
         rulesGroup,
+        discoveryGroup,
         guidanceGroup,
         storageGroup,
         h('p', { className: 'dsh-filterer-status', role: feedback === 'error' ? 'alert' : 'status', 'data-dsh-filterer-status': '1' }, statusText),
