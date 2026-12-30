@@ -1,7 +1,12 @@
 import type { Config } from './config.js'
+import { RedactionMemo } from './memo.js'
 import { chooseIdLength, puaSpans } from './pua.js'
+import { StickyMatcher } from './sticky.js'
 import { errorMessage } from './util.js'
 import { DEFAULT_SESSION_KEY, TableStore, type PuaTokenTable } from './vault.js'
+
+/** Sticky values behave like session-lifetime literal words (literal priority is 70). */
+const STICKY_PRIORITY = 70
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -100,6 +105,8 @@ export const EXAMPLE_RULES: readonly RuleDefinition[] = Object.freeze([
 export interface EngineOptions {
   config: Config
   tables: TableStore
+  /** Shared memo so rule changes keep already-sent request content stable. */
+  memo?: RedactionMemo
 }
 
 export interface RedactResult {
@@ -167,12 +174,15 @@ interface Candidate {
  */
 export class SensitiveFilterEngine {
   tables: TableStore
+  memo: RedactionMemo
   rules: CompiledRule[]
   idLength: number
   batchDepth = 0
+  private stickyCache: { table: PuaTokenTable; size: number; matcher: StickyMatcher } | undefined
 
-  constructor({ config, tables }: EngineOptions) {
+  constructor({ config, tables, memo }: EngineOptions) {
     this.tables = tables
+    this.memo = memo ?? new RedactionMemo()
     const enabledRules = config.rules.filter(rule => rule.enabled).length + (config.exampleRule ? 1 : 0)
     this.idLength = chooseIdLength(config.sensitiveWords.length + enabledRules, enabledRules > 0)
     const rules: CompiledRule[] = []
@@ -210,6 +220,10 @@ export class SensitiveFilterEngine {
 
   /** Defer table persistence until the matching {@link endBatch}. */
   beginBatch(): void {
+    // Build the sticky matcher from the table snapshot at request start. A
+    // batch may add entries for newly matched values; those are covered by the
+    // active rules and do not need to become sticky until the next request.
+    if (this.batchDepth === 0) this.stickyCache = undefined
     this.batchDepth += 1
   }
 
@@ -219,14 +233,39 @@ export class SensitiveFilterEngine {
     if (this.batchDepth === 0) this.tables.flush()
   }
 
+  /** Occurrences of values already protected in this session's table. */
+  private stickyCandidates(
+    text: string,
+    table: PuaTokenTable,
+    existing: readonly (readonly [number, number])[],
+  ): Candidate[] {
+    if (table.size === 0) return []
+    let cache = this.stickyCache
+    if (cache === undefined
+      || cache.table !== table
+      || (this.batchDepth === 0 && cache.size !== table.size)) {
+      cache = { table, size: table.size, matcher: new StickyMatcher(table.entries.values()) }
+      this.stickyCache = cache
+    }
+    const candidates: Candidate[] = []
+    for (const match of cache.matcher.find(text)) {
+      if (overlaps(match.start, match.end, existing)) continue
+      candidates.push({ start: match.start, end: match.end, value: match.value, priority: STICKY_PRIORITY })
+    }
+    return candidates
+  }
+
   /**
    * Replace every rule match with a random PUA ID from the session's table.
    * Existing PUA sequences are protected and left untouched.
    */
   redact(text: string, sessionKey = DEFAULT_SESSION_KEY): RedactResult {
-    if (typeof text !== 'string' || text.length === 0 || !this.hasRules) {
+    if (typeof text !== 'string' || text.length === 0) {
       return { text, changed: false }
     }
+    const table = this.tables.get(sessionKey)
+    const hasSticky = table !== undefined && table.size > 0
+    if (!this.hasRules && !hasSticky) return { text, changed: false }
     const existing = puaSpans(text)
     const candidates: Candidate[] = []
     for (const rule of this.rules) {
@@ -247,24 +286,35 @@ export class SensitiveFilterEngine {
         candidates.push({ start, end, value, priority: rule.priority })
       }
     }
-    if (candidates.length === 0) return { text, changed: false }
-    const table = this.tables.tableFor(sessionKey, this.idLength)
-    candidates.sort((left, right) =>
+    const sticky = table !== undefined && table.size > 0 ? this.stickyCandidates(text, table, existing) : []
+    if (candidates.length === 0 && sticky.length === 0) return { text, changed: false }
+
+    // A current-rule match that only partially overlaps a previously protected
+    // value would split that value; let the known value cover itself instead.
+    // A broader current match that fully contains a known value is allowed so
+    // new rules can still protect additional surrounding text.
+    const current = sticky.length === 0 ? candidates : candidates.filter(candidate =>
+      sticky.every(match =>
+        !overlaps(candidate.start, candidate.end, [[match.start, match.end]])
+        || (candidate.start <= match.start && candidate.end >= match.end)))
+    const combined = sticky.length === 0 ? current : [...current, ...sticky]
+    combined.sort((left, right) =>
       right.priority - left.priority
       || left.start - right.start
       || (right.end - right.start) - (left.end - left.start))
     const selected: Candidate[] = []
-    for (const candidate of candidates) {
+    for (const candidate of combined) {
       if (overlaps(candidate.start, candidate.end, selected.map(item => [item.start, item.end] as [number, number]))) continue
       selected.push(candidate)
     }
     selected.sort((left, right) => left.start - right.start)
+    const tokenTable = table ?? this.tables.tableFor(sessionKey, this.idLength)
     const pieces: string[] = []
     let cursor = 0
     let changed = false
     for (const candidate of selected) {
       pieces.push(text.slice(cursor, candidate.start))
-      const replacement = this.tokenizeValue(candidate.value, text, table)
+      const replacement = this.tokenizeValue(candidate.value, text, tokenTable)
       pieces.push(replacement)
       cursor = candidate.end
       if (replacement !== candidate.value) changed = true

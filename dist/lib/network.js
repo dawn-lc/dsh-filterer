@@ -1,3 +1,4 @@
+import { memoSignature } from "./memo.js";
 import { errorMessage, isPlainObject } from "./util.js";
 import { DEFAULT_SESSION_KEY } from "./vault.js";
 function defineValue(target, key, value) {
@@ -80,6 +81,27 @@ function redactMessage(message, engine, sessionKey) {
     return next;
   });
   return changed ? { ...message, content } : message;
+}
+function cachedRedaction(engine, sessionKey, key, source, compute) {
+  const signature = memoSignature(source);
+  if (signature === void 0) return compute();
+  const cached = engine.memo.get(sessionKey, key, signature);
+  if (cached.hit) return cached.value;
+  const result = compute();
+  engine.memo.set(sessionKey, key, signature, result);
+  return result;
+}
+function redactMessageStable(message, engine, sessionKey) {
+  if (!isPlainObject(message) || typeof message.id !== "string" || message.id.length === 0) {
+    return redactMessage(message, engine, sessionKey);
+  }
+  const id = message.id;
+  const result = cachedRedaction(engine, sessionKey, `message:${id}`, [message.role, message.content], () => {
+    const next = redactMessage(message, engine, sessionKey);
+    if (next === message || !isPlainObject(next)) return { changed: false, value: void 0 };
+    return { changed: true, value: next.content };
+  });
+  return result.changed ? { ...message, content: result.value } : message;
 }
 function redactSchemaNode(node, engine, sessionKey, depth = 0) {
   if (depth > 64) return node;
@@ -170,6 +192,29 @@ function redactToolHistory(history, engine, sessionKey) {
   }
   return changed ? next : history;
 }
+function redactToolsStable(tools, engine, sessionKey) {
+  if (!Array.isArray(tools)) return tools;
+  const result = cachedRedaction(engine, sessionKey, "tools", tools, () => {
+    const next = redactToolSchemas(tools, engine, sessionKey);
+    return next === tools ? { changed: false, value: void 0 } : { changed: true, value: next };
+  });
+  return result.changed ? result.value : tools;
+}
+function redactToolHistoryStable(history, engine, sessionKey) {
+  if (!isPlainObject(history)) return history;
+  const result = cachedRedaction(engine, sessionKey, "toolHistory", history, () => {
+    const next = redactToolHistory(history, engine, sessionKey);
+    return next === history ? { changed: false, value: void 0 } : { changed: true, value: next };
+  });
+  return result.changed ? result.value : history;
+}
+function redactSystemStable(system, engine, sessionKey) {
+  const result = cachedRedaction(engine, sessionKey, "system", system, () => {
+    const next = engine.redact(system, sessionKey);
+    return next.changed ? { changed: true, value: next.text } : { changed: false, value: void 0 };
+  });
+  return result.changed && result.value !== void 0 ? result.value : system;
+}
 function redactRequest(options, engine, sessionKey = DEFAULT_SESSION_KEY) {
   if (!isPlainObject(options)) return options;
   engine.beginBatch();
@@ -183,16 +228,16 @@ function redactRequestBody(options, engine, sessionKey) {
   let changed = false;
   const output = { ...options };
   if (typeof options.system === "string") {
-    const result = engine.redact(options.system, sessionKey);
-    if (result.changed) {
-      output.system = result.text;
+    const system = redactSystemStable(options.system, engine, sessionKey);
+    if (system !== options.system) {
+      output.system = system;
       changed = true;
     }
   }
   if (Array.isArray(options.messages)) {
     let messagesChanged = false;
     const messages = options.messages.map((message) => {
-      const next = redactMessage(message, engine, sessionKey);
+      const next = redactMessageStable(message, engine, sessionKey);
       if (next !== message) messagesChanged = true;
       return next;
     });
@@ -202,14 +247,14 @@ function redactRequestBody(options, engine, sessionKey) {
     }
   }
   if (Array.isArray(options.tools)) {
-    const tools = redactToolSchemas(options.tools, engine, sessionKey);
+    const tools = redactToolsStable(options.tools, engine, sessionKey);
     if (tools !== options.tools) {
       output.tools = tools;
       changed = true;
     }
   }
   if (options.toolHistory !== void 0) {
-    const toolHistory = redactToolHistory(options.toolHistory, engine, sessionKey);
+    const toolHistory = redactToolHistoryStable(options.toolHistory, engine, sessionKey);
     if (toolHistory !== options.toolHistory) {
       output.toolHistory = toolHistory;
       changed = true;

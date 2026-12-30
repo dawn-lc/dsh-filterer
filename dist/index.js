@@ -2,6 +2,7 @@ import { Config as ConfigSchema } from "./lib/config-schema.js";
 import { readConfig, resolveStatePath, resolveVaultPath } from "./lib/config.js";
 import { registerFilterCommand, registerGuidance } from "./lib/control.js";
 import { SensitiveFilterEngine } from "./lib/engine.js";
+import { RedactionMemo } from "./lib/memo.js";
 import { installLlmTransportProxy } from "./lib/network.js";
 import { resolveRootSessionId } from "./lib/sessions.js";
 import { ToggleStore } from "./lib/toggles.js";
@@ -14,13 +15,14 @@ function apply(ctx, rawConfig) {
     path: resolveVaultPath(currentConfig),
     persist: currentConfig.persist
   });
-  let engine = new SensitiveFilterEngine({ config: currentConfig, tables });
+  const memo = new RedactionMemo();
+  let engine = new SensitiveFilterEngine({ config: currentConfig, tables, memo });
   const store = new ToggleStore({ path: resolveStatePath(currentConfig), persist: currentConfig.persist });
   const refreshConfig = () => {
     const next = readConfig(rawConfig);
     if (JSON.stringify(next) !== JSON.stringify(currentConfig)) {
       currentConfig = next;
-      engine = new SensitiveFilterEngine({ config: currentConfig, tables });
+      engine = new SensitiveFilterEngine({ config: currentConfig, tables, memo });
     }
     return currentConfig;
   };

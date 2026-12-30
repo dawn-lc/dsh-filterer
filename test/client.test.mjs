@@ -890,6 +890,7 @@ test('import replaces sensitive words and rules after confirmation', async () =>
   tree = h.renderCard()
   const confirm = find(tree, node => node.props?.['data-dsh-filterer-import-confirm'] === '1')
   assert.ok(confirm)
+  assert.ok(textOf(confirm).includes('Values already protected in existing sessions keep their IDs'))
   const confirmButton = find(confirm, node => node.type === h.primitives.Button && textOf(node) === 'Replace and import')
   assert.ok(confirmButton)
   confirmButton.props.onClick()

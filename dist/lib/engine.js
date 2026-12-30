@@ -1,6 +1,9 @@
+import { RedactionMemo } from "./memo.js";
 import { chooseIdLength, puaSpans } from "./pua.js";
+import { StickyMatcher } from "./sticky.js";
 import { errorMessage } from "./util.js";
 import { DEFAULT_SESSION_KEY, TableStore } from "./vault.js";
+const STICKY_PRIORITY = 70;
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -91,11 +94,14 @@ function editorRules(config) {
 }
 class SensitiveFilterEngine {
   tables;
+  memo;
   rules;
   idLength;
   batchDepth = 0;
-  constructor({ config, tables }) {
+  stickyCache;
+  constructor({ config, tables, memo }) {
     this.tables = tables;
+    this.memo = memo ?? new RedactionMemo();
     const enabledRules = config.rules.filter((rule) => rule.enabled).length + (config.exampleRule ? 1 : 0);
     this.idLength = chooseIdLength(config.sensitiveWords.length + enabledRules, enabledRules > 0);
     const rules = [];
@@ -131,6 +137,7 @@ class SensitiveFilterEngine {
   }
   /** Defer table persistence until the matching {@link endBatch}. */
   beginBatch() {
+    if (this.batchDepth === 0) this.stickyCache = void 0;
     this.batchDepth += 1;
   }
   /** Flush once when the outermost batch completes. */
@@ -138,14 +145,32 @@ class SensitiveFilterEngine {
     this.batchDepth = Math.max(0, this.batchDepth - 1);
     if (this.batchDepth === 0) this.tables.flush();
   }
+  /** Occurrences of values already protected in this session's table. */
+  stickyCandidates(text, table, existing) {
+    if (table.size === 0) return [];
+    let cache = this.stickyCache;
+    if (cache === void 0 || cache.table !== table || this.batchDepth === 0 && cache.size !== table.size) {
+      cache = { table, size: table.size, matcher: new StickyMatcher(table.entries.values()) };
+      this.stickyCache = cache;
+    }
+    const candidates = [];
+    for (const match of cache.matcher.find(text)) {
+      if (overlaps(match.start, match.end, existing)) continue;
+      candidates.push({ start: match.start, end: match.end, value: match.value, priority: STICKY_PRIORITY });
+    }
+    return candidates;
+  }
   /**
    * Replace every rule match with a random PUA ID from the session's table.
    * Existing PUA sequences are protected and left untouched.
    */
   redact(text, sessionKey = DEFAULT_SESSION_KEY) {
-    if (typeof text !== "string" || text.length === 0 || !this.hasRules) {
+    if (typeof text !== "string" || text.length === 0) {
       return { text, changed: false };
     }
+    const table = this.tables.get(sessionKey);
+    const hasSticky = table !== void 0 && table.size > 0;
+    if (!this.hasRules && !hasSticky) return { text, changed: false };
     const existing = puaSpans(text);
     const candidates = [];
     for (const rule of this.rules) {
@@ -166,21 +191,24 @@ class SensitiveFilterEngine {
         candidates.push({ start, end, value, priority: rule.priority });
       }
     }
-    if (candidates.length === 0) return { text, changed: false };
-    const table = this.tables.tableFor(sessionKey, this.idLength);
-    candidates.sort((left, right) => right.priority - left.priority || left.start - right.start || right.end - right.start - (left.end - left.start));
+    const sticky = table !== void 0 && table.size > 0 ? this.stickyCandidates(text, table, existing) : [];
+    if (candidates.length === 0 && sticky.length === 0) return { text, changed: false };
+    const current = sticky.length === 0 ? candidates : candidates.filter((candidate) => sticky.every((match) => !overlaps(candidate.start, candidate.end, [[match.start, match.end]]) || candidate.start <= match.start && candidate.end >= match.end));
+    const combined = sticky.length === 0 ? current : [...current, ...sticky];
+    combined.sort((left, right) => right.priority - left.priority || left.start - right.start || right.end - right.start - (left.end - left.start));
     const selected = [];
-    for (const candidate of candidates) {
+    for (const candidate of combined) {
       if (overlaps(candidate.start, candidate.end, selected.map((item) => [item.start, item.end]))) continue;
       selected.push(candidate);
     }
     selected.sort((left, right) => left.start - right.start);
+    const tokenTable = table ?? this.tables.tableFor(sessionKey, this.idLength);
     const pieces = [];
     let cursor = 0;
     let changed = false;
     for (const candidate of selected) {
       pieces.push(text.slice(cursor, candidate.start));
-      const replacement = this.tokenizeValue(candidate.value, text, table);
+      const replacement = this.tokenizeValue(candidate.value, text, tokenTable);
       pieces.push(replacement);
       cursor = candidate.end;
       if (replacement !== candidate.value) changed = true;

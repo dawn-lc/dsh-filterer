@@ -1,4 +1,5 @@
 import type { SensitiveFilterEngine } from './engine.js'
+import { memoSignature } from './memo.js'
 import { errorMessage, isPlainObject } from './util.js'
 import { DEFAULT_SESSION_KEY } from './vault.js'
 
@@ -105,6 +106,49 @@ function redactMessage(message: unknown, engine: SensitiveFilterEngine, sessionK
   return changed ? { ...message, content } : message
 }
 
+interface CachedRedaction<T> {
+  changed: boolean
+  value: T | undefined
+}
+
+/**
+ * Reuse the first redacted form of a structurally identified request part.
+ * The memo is shared across config changes, so importing new rules only
+ * affects content that has not been sent yet.
+ */
+function cachedRedaction<T>(
+  engine: SensitiveFilterEngine,
+  sessionKey: string,
+  key: string,
+  source: unknown,
+  compute: () => CachedRedaction<T>,
+): CachedRedaction<T> {
+  const signature = memoSignature(source)
+  if (signature === undefined) return compute()
+  const cached = engine.memo.get(sessionKey, key, signature)
+  if (cached.hit) return cached.value as CachedRedaction<T>
+  const result = compute()
+  engine.memo.set(sessionKey, key, signature, result)
+  return result
+}
+
+function redactMessageStable(
+  message: unknown,
+  engine: SensitiveFilterEngine,
+  sessionKey: string,
+): unknown {
+  if (!isPlainObject(message) || typeof message.id !== 'string' || message.id.length === 0) {
+    return redactMessage(message, engine, sessionKey)
+  }
+  const id = message.id
+  const result = cachedRedaction<unknown>(engine, sessionKey, `message:${id}`, [message.role, message.content], () => {
+    const next = redactMessage(message, engine, sessionKey)
+    if (next === message || !isPlainObject(next)) return { changed: false, value: undefined }
+    return { changed: true, value: next.content }
+  })
+  return result.changed ? { ...message, content: result.value } : message
+}
+
 function redactSchemaNode(node: unknown, engine: SensitiveFilterEngine, sessionKey: string, depth = 0): unknown {
   if (depth > 64) return node
   if (Array.isArray(node)) {
@@ -197,6 +241,32 @@ function redactToolHistory(history: unknown, engine: SensitiveFilterEngine, sess
   return changed ? next : history
 }
 
+function redactToolsStable(tools: unknown, engine: SensitiveFilterEngine, sessionKey: string): unknown {
+  if (!Array.isArray(tools)) return tools
+  const result = cachedRedaction<unknown>(engine, sessionKey, 'tools', tools, () => {
+    const next = redactToolSchemas(tools, engine, sessionKey)
+    return next === tools ? { changed: false, value: undefined } : { changed: true, value: next }
+  })
+  return result.changed ? result.value : tools
+}
+
+function redactToolHistoryStable(history: unknown, engine: SensitiveFilterEngine, sessionKey: string): unknown {
+  if (!isPlainObject(history)) return history
+  const result = cachedRedaction<unknown>(engine, sessionKey, 'toolHistory', history, () => {
+    const next = redactToolHistory(history, engine, sessionKey)
+    return next === history ? { changed: false, value: undefined } : { changed: true, value: next }
+  })
+  return result.changed ? result.value : history
+}
+
+function redactSystemStable(system: string, engine: SensitiveFilterEngine, sessionKey: string): string {
+  const result = cachedRedaction<string>(engine, sessionKey, 'system', system, () => {
+    const next = engine.redact(system, sessionKey)
+    return next.changed ? { changed: true, value: next.text } : { changed: false, value: undefined }
+  })
+  return result.changed && result.value !== undefined ? result.value : system
+}
+
 /**
  * Build a redacted copy of one model request. Every content-bearing string
  * (system prompt, message text/reasoning, tool results, tool-call arguments,
@@ -221,16 +291,16 @@ function redactRequestBody(options: MutableRecord, engine: SensitiveFilterEngine
   let changed = false
   const output: MutableRecord = { ...options }
   if (typeof options.system === 'string') {
-    const result = engine.redact(options.system, sessionKey)
-    if (result.changed) {
-      output.system = result.text
+    const system = redactSystemStable(options.system, engine, sessionKey)
+    if (system !== options.system) {
+      output.system = system
       changed = true
     }
   }
   if (Array.isArray(options.messages)) {
     let messagesChanged = false
     const messages = options.messages.map((message: unknown) => {
-      const next = redactMessage(message, engine, sessionKey)
+      const next = redactMessageStable(message, engine, sessionKey)
       if (next !== message) messagesChanged = true
       return next
     })
@@ -240,14 +310,14 @@ function redactRequestBody(options: MutableRecord, engine: SensitiveFilterEngine
     }
   }
   if (Array.isArray(options.tools)) {
-    const tools = redactToolSchemas(options.tools, engine, sessionKey)
+    const tools = redactToolsStable(options.tools, engine, sessionKey)
     if (tools !== options.tools) {
       output.tools = tools
       changed = true
     }
   }
   if (options.toolHistory !== undefined) {
-    const toolHistory = redactToolHistory(options.toolHistory, engine, sessionKey)
+    const toolHistory = redactToolHistoryStable(options.toolHistory, engine, sessionKey)
     if (toolHistory !== options.toolHistory) {
       output.toolHistory = toolHistory
       changed = true

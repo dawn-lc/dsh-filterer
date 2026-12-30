@@ -762,22 +762,32 @@ test('volatile configuration references update switches, words and rules without
   const options = {
     provider: 'p',
     model: 'm',
+    sessionId: 's1',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'ALPHA BETA' }] }],
   }
 
   await collect(llm.stream(options))
+  const firstText = seen.at(-1).messages[0].content[0].text
   assert.doesNotMatch(JSON.stringify(seen.at(-1)), /ALPHA/)
   assert.match(JSON.stringify(seen.at(-1)), /BETA/)
+  const alphaId = puaIds(firstText)[0]
+  assert.ok(alphaId)
 
   words = ['BETA']
   await collect(llm.stream(options))
-  assert.match(JSON.stringify(seen.at(-1)), /ALPHA/)
+  const secondText = seen.at(-1).messages[0].content[0].text
+  assert.doesNotMatch(JSON.stringify(seen.at(-1)), /ALPHA/)
   assert.doesNotMatch(JSON.stringify(seen.at(-1)), /BETA/)
+  assert.ok(secondText.includes(alphaId))
 
   rules = [{ name: 'gamma', pattern: 'GAMMA', flags: 'g', group: 0, priority: 80, exclude: [] }]
   const gammaOptions = {
     ...options,
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'GAMMA' }] }],
+    messages: [
+      ...options.messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'GAMMA reply' }] },
+      { role: 'user', content: [{ type: 'text', text: 'GAMMA' }] },
+    ],
   }
   await collect(llm.stream(gammaOptions))
   assert.doesNotMatch(JSON.stringify(seen.at(-1)), /GAMMA/)
@@ -787,6 +797,150 @@ test('volatile configuration references update switches, words and rules without
   assert.equal(JSON.stringify(seen.at(-1)), JSON.stringify(options))
   const status = commands[0].handler({ agent: { id: 's1' }, rawInput: 'status' })
   assert.match(status.text, /Global default: OFF/)
+
+  cleanups.reverse().forEach(dispose => dispose())
+  assert.equal(adapters.get('p').adapter, adapter)
+})
+
+test('rule changes keep sent messages, system text and tools stable while new messages use new rules', async (t) => {
+  const { llm, seen, adapters, adapter } = createFakeLlm()
+  const { ctx, cleanups } = createNetworkContext(llm)
+  t.after(() => { for (const dispose of cleanups.reverse()) dispose() })
+  let words = ['ALPHA']
+  let rules = []
+  apply(ctx, {
+    enabled: { get: () => true },
+    exampleRule: { get: () => false },
+    caseSensitive: { get: () => true },
+    sensitiveWords: { get: () => words },
+    rules: { get: () => rules },
+    persist: false,
+    vaultPath: undefined,
+    statePath: undefined,
+    registerCommand: false,
+    addGuidance: false,
+  })
+  const firstMessage = { id: 'msg-1', role: 'user', content: [{ type: 'text', text: 'ALPHA BETA' }] }
+  const base = {
+    provider: 'p',
+    model: 'm',
+    sessionId: 's1',
+    system: 'ALPHA BETA',
+    messages: [firstMessage],
+    tools: [{
+      name: 'read',
+      description: 'ALPHA BETA',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: 'ALPHA BETA' } },
+      },
+    }],
+    toolHistory: {
+      tools: [{ name: 'read', description: 'ALPHA BETA', parameters: { type: 'object', properties: {} } }],
+      updates: [{
+        messageId: 'dev-1',
+        additions: [{ name: 'write', description: 'ALPHA BETA', parameters: { type: 'object', properties: {} } }],
+      }],
+    },
+  }
+  await collect(llm.stream(base))
+  const sent1 = seen.at(-1)
+  const oldMessage = sent1.messages[0]
+  const frozenMessage = JSON.stringify(oldMessage)
+  const frozenSystem = sent1.system
+  const frozenTools = JSON.stringify(sent1.tools)
+  const frozenHistory = JSON.stringify(sent1.toolHistory)
+  assert.doesNotMatch(frozenMessage, /ALPHA/)
+  assert.match(frozenMessage, /BETA/)
+  assert.doesNotMatch(frozenSystem, /ALPHA/)
+  assert.match(frozenSystem, /BETA/)
+  assert.doesNotMatch(frozenTools, /ALPHA/)
+  assert.match(frozenTools, /BETA/)
+  assert.doesNotMatch(frozenHistory, /ALPHA/)
+  assert.match(frozenHistory, /BETA/)
+
+  words = ['BETA']
+  rules = [{ id: 'gamma', name: 'gamma', pattern: 'GAMMA\\d+', flags: 'g', group: 0, priority: 80, exclude: [] }]
+  const next = {
+    ...base,
+    messages: [
+      firstMessage,
+      { id: 'msg-2', role: 'user', content: [{ type: 'text', text: 'ALPHA BETA GAMMA7' }] },
+    ],
+  }
+  await collect(llm.stream(next))
+  const sent2 = seen.at(-1)
+  assert.equal(JSON.stringify(sent2.messages[0]), frozenMessage)
+  assert.equal(sent2.system, frozenSystem)
+  assert.equal(JSON.stringify(sent2.tools), frozenTools)
+  assert.equal(JSON.stringify(sent2.toolHistory), frozenHistory)
+  const alphaId = puaIds(oldMessage.content[0].text)[0]
+  assert.ok(alphaId)
+  const newText = sent2.messages[1].content[0].text
+  assert.ok(newText.includes(alphaId))
+  assert.doesNotMatch(newText, /ALPHA|BETA|GAMMA7/)
+  assert.equal(puaIds(newText).length, 3)
+
+  // The same message id with different content is redacted again with the
+  // current rules instead of reusing the old form.
+  const changed = {
+    ...base,
+    messages: [{ ...firstMessage, content: [{ type: 'text', text: 'ALPHA BETA GAMMA9' }] }],
+  }
+  await collect(llm.stream(changed))
+  const changedText = seen.at(-1).messages[0].content[0].text
+  assert.ok(changedText.includes(alphaId))
+  assert.doesNotMatch(changedText, /ALPHA|BETA|GAMMA9/)
+  assert.equal(puaIds(changedText).length, 3)
+
+  cleanups.reverse().forEach(dispose => dispose())
+  assert.equal(adapters.get('p').adapter, adapter)
+})
+
+test('sticky protection and message memo stay within each root session', async (t) => {
+  const { llm, seen, adapters, adapter } = createFakeLlm()
+  const { ctx, cleanups } = createNetworkContext(llm)
+  t.after(() => { for (const dispose of cleanups.reverse()) dispose() })
+  let words = ['ALPHA']
+  apply(ctx, {
+    enabled: { get: () => true },
+    exampleRule: { get: () => false },
+    caseSensitive: { get: () => true },
+    sensitiveWords: { get: () => words },
+    rules: { get: () => [] },
+    persist: false,
+    vaultPath: undefined,
+    statePath: undefined,
+    registerCommand: false,
+    addGuidance: false,
+  })
+  const a1 = {
+    provider: 'p',
+    model: 'm',
+    sessionId: 's1',
+    messages: [{ id: 'a1', role: 'user', content: [{ type: 'text', text: 'ALPHA' }] }],
+  }
+  await collect(llm.stream(a1))
+  const alphaId = puaIds(seen.at(-1).messages[0].content[0].text)[0]
+  assert.ok(alphaId)
+
+  words = []
+  const a2 = { ...a1, messages: [{ id: 'a2', role: 'user', content: [{ type: 'text', text: 'ALPHA' }] }] }
+  await collect(llm.stream(a2))
+  assert.equal(seen.at(-1).messages[0].content[0].text, alphaId)
+
+  const b1 = {
+    provider: 'p',
+    model: 'm',
+    sessionId: 's2',
+    messages: [{ id: 'b1', role: 'user', content: [{ type: 'text', text: 'ALPHA' }] }],
+  }
+  await collect(llm.stream(b1))
+  assert.equal(seen.at(-1).messages[0].content[0].text, 'ALPHA')
+
+  const b2 = { ...b1, messages: [{ id: 'a2', role: 'user', content: [{ type: 'text', text: 'ALPHA' }] }] }
+  await collect(llm.stream(b2))
+  assert.equal(seen.at(-1).messages[0].content[0].text, 'ALPHA')
 
   cleanups.reverse().forEach(dispose => dispose())
   assert.equal(adapters.get('p').adapter, adapter)

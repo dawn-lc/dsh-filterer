@@ -6,6 +6,7 @@ import test from 'node:test'
 
 import { normalizeConfig, readConfig } from '../dist/lib/config.js'
 import { EXAMPLE_RULES, SensitiveFilterEngine, editorRules } from '../dist/lib/engine.js'
+import { RedactionMemo } from '../dist/lib/memo.js'
 import { chooseIdLength, PuaTokenTable, PUA_ESCAPE, PUA_ALPHABET_SIZE } from '../dist/lib/pua.js'
 import { resolveRootSessionId } from '../dist/lib/sessions.js'
 import { TableStore } from '../dist/lib/vault.js'
@@ -248,6 +249,83 @@ test('table persistence keeps per-session IDs stable across engine reloads', (t)
   const secondResult = second.engine.redact(original, 'session-a')
   assert.equal(secondResult.text, firstResult.text)
   assert.equal(second.engine.restore(firstResult.text, 'session-a'), original)
+})
+
+test('values protected in a session stay protected after their rules are removed', (t) => {
+  const { engine: first, tables } = makeEngine(t, { sensitiveWords: ['ALPHA', 'ALPHA BETA'] })
+  const original = 'ALPHA BETA and ALPHA'
+  const firstResult = first.redact(original, 'session-a')
+  assert.equal(firstResult.changed, true)
+  assert.equal(first.restore(firstResult.text, 'session-a'), original)
+
+  const second = new SensitiveFilterEngine({ config: normalizeConfig({ persist: false }), tables })
+  assert.equal(second.hasRules, false)
+  const stickyResult = second.redact(original, 'session-a')
+  assert.equal(stickyResult.text, firstResult.text)
+  assert.equal(second.restore(stickyResult.text, 'session-a'), original)
+
+  const otherSession = second.redact(original, 'session-b')
+  assert.equal(otherSession.changed, false)
+  assert.equal(otherSession.text, original)
+})
+
+test('sticky protection covers regex captures and multiline values', (t) => {
+  const { engine: first, tables } = makeEngine(t, {
+    sensitiveWords: ['line one\nline two'],
+    rules: [{ id: 'token', name: 'token', pattern: 'TOKEN-(\\w+)', flags: 'g', group: 1, priority: 80, exclude: [] }],
+  })
+  const original = 'TOKEN-abc123\nline one\nline two'
+  const firstResult = first.redact(original, 'session-m')
+  assert.equal(first.restore(firstResult.text, 'session-m'), original)
+
+  const second = new SensitiveFilterEngine({ config: normalizeConfig({ persist: false }), tables })
+  const stickyResult = second.redact(original, 'session-m')
+  assert.equal(stickyResult.text, firstResult.text)
+  assert.equal(second.restore(stickyResult.text, 'session-m'), original)
+})
+
+test('partial current-rule matches cannot split a sticky value, while a broader rule can cover it', (t) => {
+  const { engine: first, tables } = makeEngine(t, { sensitiveWords: ['Alice'] })
+  const firstResult = first.redact('Alice', 'session-p')
+  const aliceId = puaIds(firstResult.text)[0]
+  assert.ok(aliceId)
+
+  const partial = new SensitiveFilterEngine({
+    config: normalizeConfig({
+      persist: false,
+      rules: [{ id: 'ali', name: 'ali', pattern: 'Ali', flags: 'g', group: 0, priority: 100, exclude: [] }],
+    }),
+    tables,
+  })
+  assert.equal(partial.redact('Alice', 'session-p').text, aliceId)
+  assert.equal(partial.redact('Ali', 'session-p').changed, true)
+
+  const broader = new SensitiveFilterEngine({
+    config: normalizeConfig({
+      persist: false,
+      rules: [{ id: 'full', name: 'full', pattern: 'Alice Smith', flags: 'g', group: 0, priority: 80, exclude: [] }],
+    }),
+    tables,
+  })
+  const covered = broader.redact('Alice Smith', 'session-p')
+  const ids = puaIds(covered.text)
+  assert.equal(ids.length, 1)
+  assert.notEqual(ids[0], aliceId)
+  assert.equal(broader.restore(covered.text, 'session-p'), 'Alice Smith')
+})
+
+test('redaction memo is session-scoped, signature-checked and bounded', () => {
+  const memo = new RedactionMemo({ maxSessions: 2 })
+  memo.set('a', 'key', 'sig-1', { changed: false, value: undefined })
+  memo.set('b', 'key', 'sig-1', { changed: false, value: undefined })
+  assert.equal(memo.get('a', 'key', 'sig-1').hit, true)
+  memo.set('c', 'key', 'sig-1', { changed: false, value: undefined })
+  assert.equal(memo.get('b', 'key', 'sig-1').hit, false)
+  assert.equal(memo.get('a', 'key', 'sig-1').hit, true)
+  assert.equal(memo.get('a', 'key', 'sig-2').hit, false)
+  const cached = memo.get('a', 'key', 'sig-1')
+  assert.equal(cached.hit, true)
+  assert.deepEqual(cached.value, { changed: false, value: undefined })
 })
 
 test('table overflow uses the reserved PUA escape and stays parseable', (t) => {

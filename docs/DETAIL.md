@@ -80,6 +80,12 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 - `vault.json` 保存每个根会话的 `idLength`、`generation` 与 `entries`（明文 ID → 原文），原子写入并尽力设置仅当前用户可访问权限；损坏、旧格式或非法 ID 会拒绝加载，不静默覆盖。vault 位于工作区之外（profile 数据目录）。
 - 一次模型请求的脱敏使用批处理，只在结束时写盘一次；`persist: false` 时表仅在内存中，进程重启后旧 ID 无法还原。
 
+### 4.1 会话粘性保护与缓存稳定
+
+- **粘性保护**：`SensitiveFilterEngine.redact` 除当前规则外，还会用 Aho-Corasick（`src/lib/sticky.ts`）在当前根会话表的原文条目中查找匹配。某个原文一旦在某根会话中被保护，之后即使对应敏感词/规则被移除或停用，该会话后续消息中的相同原文仍会使用原 ID。粘性候选与字面敏感词同优先级（70）；当前规则与粘性值部分重叠但未完整包含它时，该当前候选会被丢弃，由粘性值完整覆盖；完整包含粘性值的更宽当前规则仍可整体覆盖它。粘性保护只作用于该根会话表，其他根会话（含新会话）仍按当前词库/规则判断。该机制不需要新增持久化字段，直接复用 vault 中已有的原文条目。
+- **缓存稳定**：`RedactionMemo`（`src/lib/memo.ts`）在进程内按根会话隔离并记忆已发送内容的脱敏结果：消息使用 DSH 稳定的 `MessageId` + 角色/内容 SHA-256 签名；`system` 字符串、`tools` 与 `toolHistory` 使用完整内容签名。引擎因 volatile 配置变化重建时共享同一个 memo，因此导入/修改词库或规则后，已发送过的内容保持字节稳定（前缀缓存不因重写旧历史而失效）；尚未发送的新消息与新内容才使用当前规则，并对当前会话的粘性值继续按原 ID 脱敏。消息或工具内容发生变化（签名不同）会按当前规则重新脱敏。memo 最多保留最近使用的 32 个根会话，仅存在于插件进程内；插件重启后旧内容会按当时规则 + 粘性保护重新计算，粘性值仍使用原 ID。
+- **导入语义**：导入替换的是“之后用于新内容”的全局词库/规则；旧根会话中已经保护过的原文继续受保护（原 ID 不变），已发送内容保持原样，避免前缀缓存失效。新增规则不会追溯改写已经发给模型的旧消息；如果旧消息从未被保护过，它仍按之前的明文形式保留。
+
 ## 5. 每个会话 / 工作区开关
 
 `ToggleStore` 维护 `sessions`、`workspaces`、`sessionWorkspaces` 三张表并持久化到 `state.json`。
@@ -107,17 +113,18 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 - 敏感词、映射文件路径、状态文件路径不再经过 `SettingsFormModel` 暂存，也没有手动保存按钮：开关通过 `form.set` 即时写入；敏感词是「每项一个输入框 + 添加/删除」的列表（逐项 trim、忽略空项），停止输入约 700ms 或输入框失焦/按 Enter 时通过 `form.set('sensitiveWords', words)` 写入；被用户层覆盖时显示「已覆盖」标记与「恢复默认」，重置通过 `mutate` 的 `unset` 完成。两个路径字段是紧凑的两栏原生 `Input` 行（左标签 + 帮助，右输入框宽 320px、最大 55%，与开关行共用 24px/14px gap 与 10px 行内边距）：失焦或按 Enter 时写入（首尾 trim；路径留空优先 `form.unset`，否则用 `mutate` 的 `unset` 恢复默认，非空用 `form.set`）；Esc 还原为当前配置快照值并清除错误；路径含控制字符的草稿被拒绝并显示行内错误、`aria-invalid` 与红色边框，聚焦时清除；保存进行中路径输入框禁用。草稿只在接受的快照值与本地输入不冲突时同步；敏感词自动保存期间不禁用输入框。
 - 「系统提示词」分组包含 `addGuidance` 开关与「注入的系统提示词」编辑器。编辑器用 DSH `InlineEditor` 显示当前生效文本（`guidanceText` 或内置 `DEFAULT_GUIDANCE`），`onSave`（Enter）或「保存提示词」按钮调用 `form.set('guidanceText', value)`（value 为 trim 后的自定义文本）；`onCancel`（Esc）还原为已保存的生效文本；「恢复默认」通过 `form.unset`（不可用时退回 `mutate` 的 `unset` 或 `set('guidanceText', '')`）清除自定义；草稿为空或 trim 后等于内置默认时写入 unset，避免把内置默认复制进配置文件。只读/保存中时以只读段落显示当前文本，按钮禁用；被用户层覆盖时显示「已覆盖」标签。编辑器显示默认文本，因此用户可以直接基于内置提示词修改。
 - 规则编辑器使用本地草稿 state，标题栏显示规则数量与「新增规则 / 保存规则 / 撤销修改」，每条规则上方显示 `规则 ID`，行内是「启用」`Switch`、标志 `Input` 与标志含义说明，下方是带标签的字段（匹配、排除、捕获组、优先级、名称）；「排除」是「每项一个正则输入框 + 添加/删除」的列表，空项在保存时忽略。每条规则提供上移/下移/删除 `Button`。唯一的示例规则以只读「示例」行显示在列表顶部，其启用开关对应 `exampleRule`；保存规则时通过 `mutate(ops, revision)` 一起写入 `exampleRule` 与 `rules`（`mutate` 不可用时退回逐个 `set`）。保存前逐字段校验正则/flags、非负整数捕获组、有限优先级与排除正则；配置层再校验规则 ID 唯一与 `enabled` 为布尔值。独立的「预览」卡片模拟实际发往模型的版本：把当前编辑器里的字面敏感词、启用的草稿规则与示例规则按与主机引擎相同的优先级/区间规则选中，替换为临时随机 PUA ID。模拟表使用由条目数决定的 `idLength`、固定种子的临时 PRNG 和与主机相同的 `PuaTokenTable`；同一原文在本次预览中复用同一 ID，多行命中按行拆分，样例中已有的 PUA 序列被保护。预览无法访问当前会话的真实表，界面明确标注 ID 为临时模拟、实际请求使用当前会话表。预览不保存也不写入 vault；样例文本使用 `InlineEditor`（`Enter` 运行预览、`Shift+Enter` 换行、`Esc` 不执行操作，只读/保存中时显示为只读 `CodeBlock`），结果用 `CodeBlock` 展示（带复制按钮），命中列表显示规则名、模拟 ID 与原文。
-- 导入导出：分组顶部的「导出」读取当前编辑器草稿（敏感词、自定义规则、`exampleRule`），校验所有规则后用 `Blob` + `<a download>` 下载 `dsh-filterer-<timestamp>.json`，格式为 `{format:"dsh-filterer",version:1,exportedAt,sensitiveWords,exampleRule,rules}`；规则含 `id`/`enabled`/`pattern`/`name`/`flags`/`group`/`priority`/`exclude`，不包含 `caseSensitive`、`enabled` 与 vault 表。「导入」通过隐藏的 `<input type="file">` 读取 `.json`（2 MB 上限、10000 个敏感词、5000 条规则），校验失败显示行内错误且不修改配置；成功后显示确认提示，确认才通过 `mutate`（或退回逐个 `set`）一次性替换 `sensitiveWords`、`rules` 与文件中的 `exampleRule`，并同步编辑器草稿、清除规则脏状态与预览。导入是替换而非合并；与内置示例规则冲突的自定义规则 ID 会自动加后缀。
-- 开关、规则与 `guidanceText` 保存后由 `refreshConfig()` 重新读取 volatile 引用并重建规则引擎，下一条模型请求立即生效；`persist`、`vaultPath`、`statePath`、`registerCommand`、`addGuidance` 等普通字段修改后由 DSH 重启插件。
+- 导入导出：分组顶部的「导出」读取当前编辑器草稿（敏感词、自定义规则、`exampleRule`），校验所有规则后用 `Blob` + `<a download>` 下载 `dsh-filterer-<timestamp>.json`，格式为 `{format:"dsh-filterer",version:1,exportedAt,sensitiveWords,exampleRule,rules}`；规则含 `id`/`enabled`/`pattern`/`name`/`flags`/`group`/`priority`/`exclude`，不包含 `caseSensitive`、`enabled` 与 vault 表。「导入」通过隐藏的 `<input type="file">` 读取 `.json`（2 MB 上限、10000 个敏感词、5000 条规则），校验失败显示行内错误且不修改配置；成功后显示确认提示（说明已有会话中已保护的值继续使用原 ID、已发送消息保持不变以稳定缓存、新消息使用导入后的规则），确认才通过 `mutate`（或退回逐个 `set`）一次性替换 `sensitiveWords`、`rules` 与文件中的 `exampleRule`，并同步编辑器草稿、清除规则脏状态与预览。导入是替换而非合并；与内置示例规则冲突的自定义规则 ID 会自动加后缀。旧会话中已保护的原文不会因为从词库/规则中移除而失效；新增规则只作用于尚未发送的新内容。
+- 开关、规则与 `guidanceText` 保存后由 `refreshConfig()` 重新读取 volatile 引用并重建规则引擎，下一条模型请求中尚未发送的新内容立即使用新配置；已发送内容由缓存稳定记忆保持原样；`persist`、`vaultPath`、`statePath`、`registerCommand`、`addGuidance` 等普通字段修改后由 DSH 重启插件。
 - 配置 UI 只编辑插件行配置；会话/工作区开关仍通过 `/filter` 命令与 `state.json` 管理。
 
 ## 7. 安全边界与限制
 
 - **服务商可见内容**：代理生效时，请求中命中用户规则的内容只以随机 PUA ID 出现；图片像素内容不替换，但附件文件名会作为内容被规则处理。
+- **已发送内容与旧值**：已发送过的请求内容会按首次脱敏结果保持稳定；新增词/规则只影响之后的新内容。旧根会话中已经保护过的值即使从配置中移除仍会按原 ID 保护；新根会话则按当前配置判断。
 - **本地明文**：透明代理意味着本地会话日志、工具参数/结果、工作区文件与 vault 都保留原文；本插件保护的是发往模型服务商的边界，不是本地磁盘加密。vault 需像密钥一样保护。
 - **不覆盖的调用**：绕过 `llm` `LlmRuntime` 的直连 HTTP 请求、嵌入在图片中的文字、模型事先知道而未从请求读取的信息。
 - **规则责任**：插件不做任何自动检测；哪些内容需要保护完全取决于用户的 `sensitiveWords` / `rules`。规则写错或漏写，内容就会原样发往模型。
-- **性能**：每次请求遍历所有内容字符串并按用户规则匹配；工具调用参数按块缓冲至闭合，增量 UI 可能比原来稍晚显示完整参数。
+- **性能**：未命中缓存稳定记忆的新内容会遍历内容字符串并按当前规则与粘性表匹配（粘性匹配用 Aho-Corasick 一次扫描）；已发送过的消息/工具/系统文本经内容签名命中 memo，不再重复执行规则匹配；工具调用参数按块缓冲至闭合，增量 UI 可能比原来稍晚显示完整参数。
 - **模型行为**：模型必须逐字符原样复用 PUA ID；仅在开启过滤的会话中，系统提示会加入引导段落（默认为以 `HARD RULE` 开头的强约束，可在设置 UI 中自定义；自定义文本按字面注入）。默认段落说明 ID 是受保护真实值的稳定别名（同一会话内相同 ID 指向同一值、不同 ID 指向不同值，系统在响应和工具调用中自动还原），其字符随机且无法据此推断原值；标识符由字符模式定义（`U+E000–U+E03F` 的极大连续串，可选一个或多个 `U+E06C` 转义前缀），不提供也不需要查表，不确定某段是否符合模式时按标识符原样保留，相邻 ID 连成的整段也必须保留。要求逐字符原样复制，明确禁止解码、翻译、规范化、大小写折叠、拆分、合并、重排、遗漏、缩写、转义成 `\uXXXX`/HTML 实体、添加引号/反引号/格式、编造或替换成相似符号/猜测值/描述；保留相邻文本/标点/其他 ID 的边界与空白，ID 嵌在单词、路径或命令中时保持周围文本不变。优先级只覆盖会改动 ID 本身的指令，翻译/总结/重写/重排/校验周围文本等指令仍适用于普通文本；不确定时保留 ID 并对其余内容执行指令。若模型改写/截断 ID（PUA 字符较特殊，部分模型可能输出不稳定），还原不会发生，工具可能找不到路径或写回错误值。
 - **失败策略**：代理层异常会让该次模型调用失败，而不是放行未脱敏请求。
 
@@ -125,5 +132,5 @@ DSH 的所有模型调用都经过 `ctx.llm`（LLM `LlmRuntime`）。插件在 `
 
 - 源码位于 `src/index.ts`、`src/lib/*.ts` 与 `src/client/index.ts`，使用 TypeScript strict 模式。
 - `scripts/build.mjs` 调用 esbuild：Host 源码编译为 `dist/**/*.js`（ESM + sourcemap），客户端源码打包为 `dist/client.js`（IIFE，React 与 `@deepseek-ai/dsh-client-ui-primitives/client` 由页面通过 loader 的 `require` 提供，均为 external、不打包副本；构建后会把 esbuild 重命名的 `require2` 参数恢复为 `require`，并把 primitives 的 require 统一为单引号）。`package.json` 的 `exports["."]` 指向 `dist/index.js`，`exports["./client"]` 指向 `dist/client.js`。
-- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 62 项回归测试）。
+- 开发命令：`npm run typecheck`（`tsc --noEmit`）、`npm run build`、`npm test`（先构建再运行 68 项回归测试）。
 - 运行时没有第三方依赖；`typescript`、`esbuild`、`@types/node`、`@types/react` 仅作为 devDependencies。修改 `src/` 后需重新构建，`npm pack` 的 `prepack` 也会自动构建。
