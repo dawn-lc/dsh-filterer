@@ -22,6 +22,10 @@ import {
   refusalDetailFromError,
 } from '../dist/lib/refusal.js'
 
+// Provider content-inspection rejection as DSH surfaces it: the response body
+// (Alibaba DashScope wording) plus the harness failure code.
+const DATA_INSPECTION_ERROR = '400 data: {"error":{"code":"data_inspection_failed","param":null,"message":"Input text data may contain inappropriate content.","type":"data_inspection_failed"},"id":"chatcmpl-8af53710-4453-9cad-a20b-8d81074ee777"} (INVALID_REQUEST)'
+
 async function* iterableOf(values) {
   for (const value of values) yield value
 }
@@ -221,6 +225,16 @@ test('content-safety refusal wording is recognised while transport and unrelated
     'Output flagged by the safety system',
     'The model refused to answer this prompt',
     'incomplete: content_filter',
+    DATA_INSPECTION_ERROR,
+    'data_inspection_failed',
+    'DataInspectionFailed',
+    'Input text data may contain inappropriate content.',
+    'Output text data may contain inappropriate content.',
+    'content inspection failed',
+    'The request contains sensitive content',
+    'Content Exists Risk',
+    '系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语',
+    '内容安全审核未通过',
   ]) {
     assert.equal(isContentSafetyRefusalMessage(message), true, message)
   }
@@ -232,6 +246,10 @@ test('content-safety refusal wording is recognised while transport and unrelated
     'pi-ai stream aborted',
     'model "x" returned a completed response with no content',
     'stream ended before a terminal response event',
+    'INVALID_REQUEST',
+    'invalid_request_error: malformed request body',
+    '400 data: {"error":{"code":"invalid_request_error","message":"Invalid JSON body"}} (INVALID_REQUEST)',
+    'Input text is too long for this model',
     '',
     undefined,
   ]) {
@@ -259,6 +277,16 @@ test('refusal details are read from finish chunks and thrown errors', () => {
   assert.equal(refusalDetailFromError(new Error('Provider finish_reason: content_filter')), 'Provider finish_reason: content_filter')
   assert.equal(refusalDetailFromError({ code: 'CONTENT_FILTER', message: 'blocked' }), 'CONTENT_FILTER: blocked')
   assert.equal(refusalDetailFromError(new Error('connection refused')), undefined)
+  assert.equal(
+    refusalDetailFromChunk({ type: 'finish', reason: { kind: 'error', failure: { message: DATA_INSPECTION_ERROR, code: 'INVALID_REQUEST' } } }),
+    DATA_INSPECTION_ERROR,
+  )
+  assert.equal(
+    refusalDetailFromChunk({ type: 'finish', reason: { kind: 'error', failure: { message: 'request failed', code: 'DATA_INSPECTION_FAILED' } } }),
+    'DATA_INSPECTION_FAILED: request failed',
+  )
+  assert.equal(refusalDetailFromError(new Error(DATA_INSPECTION_ERROR)), DATA_INSPECTION_ERROR)
+  assert.equal(refusalDetailFromError({ code: 'data_inspection_failed', message: '400 from provider' }), 'data_inspection_failed: 400 from provider')
 })
 
 test('internal discovery calls are marked and the marker survives object spreads', () => {
@@ -482,6 +510,8 @@ test('no discovery runs without xAI, when discovery is disabled, or for non-refu
         yield { type: 'finish', reason: { kind: 'error', failure: { message: 'connect ECONNREFUSED 127.0.0.1:443', code: 'TRANSPORT' } } }
       } else if (mode === 'max-tokens') {
         yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Response incomplete: max_output_tokens', code: 'PI_AI_ERROR' } } }
+      } else if (mode === 'invalid') {
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: '400 data: {"error":{"code":"invalid_request_error","message":"Invalid JSON body"}} (INVALID_REQUEST)', code: 'INVALID_REQUEST' } } }
       } else {
         yield* refusalChunks()
       }
@@ -493,9 +523,11 @@ test('no discovery runs without xAI, when discovery is disabled, or for non-refu
     await collect(llm.stream(triggerOptions({ sessionId: 's2' })))
     mode = 'normal'
     await collect(llm.stream(triggerOptions({ sessionId: 's3' })))
+    mode = 'invalid'
+    await collect(llm.stream(triggerOptions({ sessionId: 's3-invalid' })))
     await delay(10)
     assert.equal(harness.editor.calls, 0)
-    assert.equal(seen.length, 3)
+    assert.equal(seen.length, 4)
     assert.deepEqual(config.discoveredWords, [])
 
     // A real refusal afterwards still triggers discovery.
@@ -532,6 +564,64 @@ test('a thrown content-safety refusal from the adapter is observed', async (t) =
   assert.equal(seen.length, 2)
   assert.deepEqual(config.discoveredWords, ['Thrown Keyword'])
   assert.ok(config.sensitiveWords.includes('Thrown Keyword'))
+})
+
+test('provider data-inspection errors trigger discovery in finish errors and thrown failures', async (t) => {
+  // 1) A non-xAI OpenAI-compatible provider reports the 400 body as a finish error.
+  {
+    const config = makeConfig()
+    const { llm, register, seen } = createLlm()
+    let reviewPrompt = ''
+    register('p', async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: DATA_INSPECTION_ERROR, code: 'INVALID_REQUEST' } } }
+    }, ['m'])
+    register('xai', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        reviewPrompt = options.messages[0].content[0].text
+        yield* textChunks('{"keywords":["Alice Smith","42 Main Street"]}')
+        return
+      }
+      yield* refusalChunks()
+    }, ['grok-4.5', 'grok-4.7'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+
+    await collect(llm.stream(triggerOptions({ provider: 'p', model: 'm' })))
+    await waitFor(() => harness.editor.calls === 1, 'configuration write')
+    assert.equal(seen.length, 2)
+    assert.equal(isDiscoveryCall(seen[0].options), false)
+    assert.equal(isDiscoveryCall(seen[1].options), true)
+    assert.equal(seen[1].options.provider, 'xai')
+    assert.equal(seen[1].options.model, 'grok-4.5')
+    // The refusal detail is passed to Grok, and the request content is redacted.
+    assert.ok(reviewPrompt.includes(`Provider refusal reason: ${DATA_INSPECTION_ERROR}`))
+    assert.ok(reviewPrompt.includes('Alice Smith lives at 42 Main Street.'))
+    assert.equal(reviewPrompt.includes('SECRET'), false)
+    assert.deepEqual(config.discoveredWords, ['Alice Smith', '42 Main Street'])
+    assert.deepEqual(config.sensitiveWords, ['SECRET', 'placeholder', 'Alice Smith', '42 Main Street'])
+  }
+
+  // 2) The same error thrown by an adapter is observed too.
+  {
+    const config = makeConfig()
+    const { llm, register, seen } = createLlm()
+    register('xai', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        yield* textChunks('{"keywords":["Thrown Inspection Keyword"]}')
+        return
+      }
+      throw new Error(DATA_INSPECTION_ERROR)
+    }, ['grok-4.7'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+
+    await assert.rejects(() => collect(llm.stream(triggerOptions({ sessionId: 'insp-throw' }))), /data_inspection_failed/)
+    await waitFor(() => harness.editor.calls === 1, 'configuration write')
+    assert.equal(seen.length, 2)
+    assert.equal(isDiscoveryCall(seen[1].options), true)
+    assert.deepEqual(config.discoveredWords, ['Thrown Inspection Keyword'])
+    assert.ok(config.sensitiveWords.includes('Thrown Inspection Keyword'))
+  }
 })
 
 test('identical refusals are reviewed once; new or different refusals are reviewed again', async (t) => {
