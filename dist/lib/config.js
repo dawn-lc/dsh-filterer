@@ -12,6 +12,7 @@ const CONFIG_KEYS = [
   "discoveryProvider",
   "discoveryModel",
   "discoveryErrorKeywords",
+  "discoverySystemPrompt",
   "discoveredWords",
   "persist",
   "vaultPath",
@@ -130,6 +131,11 @@ function normalizeDiscoveryErrorKeywords(value) {
   }
   return [...seen];
 }
+function normalizeDiscoverySystemPrompt(value) {
+  if (value === void 0) return "";
+  if (typeof value !== "string") fail("discoverySystemPrompt must be a string");
+  return value.trim();
+}
 function normalizeConfig(raw) {
   const input = raw === void 0 ? {} : isPlainObject(raw) ? raw : fail("config must be an object");
   return {
@@ -151,6 +157,7 @@ function normalizeConfig(raw) {
     discoveryProvider: normalizeDiscoveryText(input.discoveryProvider, "discoveryProvider"),
     discoveryModel: normalizeDiscoveryText(input.discoveryModel, "discoveryModel"),
     discoveryErrorKeywords: normalizeDiscoveryErrorKeywords(input.discoveryErrorKeywords),
+    discoverySystemPrompt: normalizeDiscoverySystemPrompt(input.discoverySystemPrompt),
     discoveredWords: normalizeWords(input.discoveredWords, "discoveredWords"),
     persist: readBoolean(input, "persist", true),
     vaultPath: normalizeVaultPath(input.vaultPath),

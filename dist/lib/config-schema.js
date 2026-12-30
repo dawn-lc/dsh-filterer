@@ -82,6 +82,10 @@ function createConfigSchema(z2) {
       z2.array(z2.string()).default([]),
       "Extra keywords that mark a model error as a content-safety refusal and trigger discovery. Matched as case-insensitive substrings against the error message and code, in addition to the built-in refusal patterns."
     ),
+    discoverySystemPrompt: live(
+      z2.string().default(""),
+      "Optional custom system prompt for the keyword-extraction call. Empty uses the built-in review instructions. Custom text replaces the built-in system prompt verbatim; keep the placeholder-ID and JSON output rules if you customize it."
+    ),
     discoveredWords: live(
       z2.array(z2.string()).default([]),
       "Sensitive words discovered by the keyword-extraction review flow, recorded separately for later human review."

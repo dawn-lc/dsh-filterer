@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import test from 'node:test'
 
 import { Config } from '../dist/index.js'
+import { DEFAULT_DISCOVERY_SYSTEM_PROMPT } from '../dist/lib/discovery-prompt.js'
 import { DEFAULT_GUIDANCE } from '../dist/lib/guidance.js'
 import { makePrimitivesStub, normalizeChildren } from './support/client-harness.mjs'
 
@@ -168,6 +169,7 @@ const DEFAULT_VALUE = {
   discoveryProvider: '',
   discoveryModel: '',
   discoveryErrorKeywords: [],
+  discoverySystemPrompt: '',
   discoveredWords: [],
   persist: true,
   vaultPath: '',
@@ -697,6 +699,79 @@ test('auto-discovery provider, model and custom model-error keywords save throug
   keywordsFieldOf(tree).props.onBlur()
   await flush()
   same(h.calls.at(-1), ['discoveryErrorKeywords', []])
+})
+
+test('the review system prompt can be edited, saved, restored and shown read-only', async () => {
+  const h = mountClient({
+    value: { ...DEFAULT_VALUE, discoverySystemPrompt: '' },
+  })
+  let tree = h.renderCard()
+  const fieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'discoverySystemPrompt')
+  const editorOf = current => find(current, node => node.type === h.primitives.InlineEditor
+    && node.props.label === 'Review system prompt')
+  const buttonOf = (current, label) => find(current, node => node.type === h.primitives.Button && textOf(node) === label)
+  const flush = async () => {
+    for (let index = 0; index < 5; index += 1) await Promise.resolve()
+  }
+  assert.ok(fieldOf(tree))
+  assert.ok(textOf(fieldOf(tree)).includes('System prompt sent to the extraction model for each review call'))
+  assert.equal(editorOf(tree).props.value, DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  assert.equal(buttonOf(tree, 'Save review prompt').props.disabled, true)
+  assert.equal(buttonOf(tree, 'Restore default review prompt').props.disabled, true)
+
+  editorOf(tree).props.onChange('Custom review system prompt with {literal} braces')
+  tree = h.renderCard()
+  assert.equal(buttonOf(tree, 'Save review prompt').props.disabled, false)
+  buttonOf(tree, 'Save review prompt').props.onClick()
+  await flush()
+  same(h.calls.at(-1), ['discoverySystemPrompt', 'Custom review system prompt with {literal} braces'])
+  h.snapshot.value = { ...h.snapshot.value, discoverySystemPrompt: 'Custom review system prompt with {literal} braces' }
+  tree = h.renderCard()
+  assert.equal(editorOf(tree).props.value, 'Custom review system prompt with {literal} braces')
+  assert.equal(buttonOf(tree, 'Restore default review prompt').props.disabled, false)
+
+  // Esc reverts to the saved effective text.
+  editorOf(tree).props.onChange('discard me')
+  tree = h.renderCard()
+  editorOf(tree).props.onCancel()
+  tree = h.renderCard()
+  assert.equal(editorOf(tree).props.value, 'Custom review system prompt with {literal} braces')
+
+  // Restoring the default unsets the custom prompt.
+  buttonOf(tree, 'Restore default review prompt').props.onClick()
+  await flush()
+  same(h.mutations.at(-1), [[{ op: 'unset', path: ['discoverySystemPrompt'] }], 3])
+
+  // Saving text identical to the built-in default also clears the custom value.
+  const h2 = mountClient({
+    value: { ...DEFAULT_VALUE, discoverySystemPrompt: '  Some custom prompt  ' },
+  })
+  let tree2 = h2.renderCard()
+  const editorOf2 = current => find(current, node => node.type === h2.primitives.InlineEditor
+    && node.props.label === 'Review system prompt')
+  const flush2 = async () => {
+    for (let index = 0; index < 5; index += 1) await Promise.resolve()
+  }
+  assert.equal(editorOf2(tree2).props.value, 'Some custom prompt')
+  editorOf2(tree2).props.onChange(DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  tree2 = h2.renderCard()
+  find(tree2, node => node.type === h2.primitives.Button && textOf(node) === 'Save review prompt').props.onClick()
+  await flush2()
+  same(h2.mutations.at(-1), [[{ op: 'unset', path: ['discoverySystemPrompt'] }], 3])
+
+  // Overridden state shows the marker; read-only shows text instead of an editor.
+  h2.snapshot.user = { discoverySystemPrompt: 'Some custom prompt' }
+  tree2 = h2.renderCard()
+  assert.ok(find(tree2, node => node.type === h2.primitives.Tag && textOf(node) === 'Overridden'))
+  h2.snapshot.writable = false
+  tree2 = h2.renderCard()
+  assert.equal(find(tree2, node => node.type === h2.primitives.InlineEditor
+    && node.props.label === 'Review system prompt'), undefined)
+  const readOnly = find(tree2, node => node.props?.['data-dsh-filterer-discovery-prompt-text'] === '1')
+  assert.ok(readOnly)
+  assert.equal(textOf(readOnly), DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  assert.equal(find(tree2, node => node.props?.['data-dsh-filterer-discovery-prompt-save'] === '1').props.disabled, true)
+  assert.equal(find(tree2, node => node.props?.['data-dsh-filterer-discovery-prompt-reset'] === '1').props.disabled, true)
 })
 
 test('system prompt guidance can be edited, saved and restored to default', async () => {

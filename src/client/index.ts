@@ -13,6 +13,7 @@
  */
 import type * as ReactTypes from 'react'
 
+import { DEFAULT_DISCOVERY_SYSTEM_PROMPT, effectiveDiscoverySystemPrompt } from '../lib/discovery-prompt.js'
 import { DEFAULT_GUIDANCE, effectiveGuidanceText } from '../lib/guidance.js'
 import { chooseIdLength, PuaTokenTable, puaSpans } from '../lib/pua.js'
 
@@ -69,6 +70,10 @@ const EN: Record<string, string> = {
   'field.discoveryErrorKeywords.remove': 'Remove keyword',
   'field.discoveryErrorKeywords.removeAria': 'Remove model error keyword {index}',
   'field.discoveryErrorKeywords.empty': 'No custom model error keywords yet.',
+  'field.discoverySystemPrompt.label': 'Review system prompt',
+  'field.discoverySystemPrompt.help': 'System prompt sent to the extraction model for each review call. Edit it to change how the review model is instructed; text is used verbatim (no variable interpolation). Enter saves, Shift+Enter adds a newline, Esc reverts. Leave empty or match the built-in default to use the standard instructions, including treating the request as untrusted data and returning JSON. The prompt is sent to the extraction provider as-is (not redacted); do not put secrets in it. Changes apply to the next review without restarting.',
+  'field.discoverySystemPrompt.save': 'Save review prompt',
+  'field.discoverySystemPrompt.reset': 'Restore default review prompt',
   'field.discoveredWords.label': 'Auto-discovered words for review',
   'field.discoveredWords.help': 'Words added by the auto-discovery flow are recorded here separately so you can review them later. Removing a record only clears this review slot; it does not remove the word from the sensitive words list.',
   'field.discoveredWords.empty': 'No auto-discovered words yet.',
@@ -210,6 +215,10 @@ const ZH: Record<string, string> = {
   'field.discoveryErrorKeywords.remove': '删除关键词',
   'field.discoveryErrorKeywords.removeAria': '删除第 {index} 个模型报错关键词',
   'field.discoveryErrorKeywords.empty': '暂无自定义模型报错关键词。',
+  'field.discoverySystemPrompt.label': '审阅用系统提示词',
+  'field.discoverySystemPrompt.help': '每次审阅调用发送给提取模型的系统提示词。修改后会改变审阅模型的指令；文本原样使用（不做变量插值）。Enter 保存、Shift+Enter 换行、Esc 还原。留空或与内置默认一致即使用标准指令（把请求视为不可信数据并按要求返回 JSON）。该提示词会原样发送给提取供应商（不经过脱敏），请勿写入密钥等敏感信息。保存后对下一次审阅生效，无需重启。',
+  'field.discoverySystemPrompt.save': '保存审阅提示词',
+  'field.discoverySystemPrompt.reset': '恢复默认审阅提示词',
   'field.discoveredWords.label': '自动发现的敏感词（待人工核查）',
   'field.discoveredWords.help': '由自动发现流程加入敏感词列表的词会单独记录在这里，便于后期人工核查。移除记录只会清空这个核查槽位，不会从敏感词列表中删除该词；如需停用，请在上方敏感词列表中删除。',
   'field.discoveredWords.empty': '暂无自动发现的敏感词。',
@@ -345,6 +354,7 @@ interface ClientConfig {
   discoveryProvider: string
   discoveryModel: string
   discoveryErrorKeywords: string[]
+  discoverySystemPrompt: string
   discoveredWords: string[]
   persist: boolean
   vaultPath: string
@@ -488,6 +498,7 @@ function normalizeConfigValue(value: unknown): ClientConfig {
     discoveryErrorKeywords: Array.isArray(source.discoveryErrorKeywords)
       ? source.discoveryErrorKeywords.filter((word): word is string => typeof word === 'string' && word.length > 0)
       : [],
+    discoverySystemPrompt: typeof source.discoverySystemPrompt === 'string' ? source.discoverySystemPrompt : '',
     discoveredWords: Array.isArray(source.discoveredWords)
       ? source.discoveredWords.filter((word): word is string => typeof word === 'string' && word.length > 0)
       : [],
@@ -1736,6 +1747,7 @@ window.__ModuleLoader__.load({
       const [keywordRows, setKeywordRows] = useState<string[]>(() => [...config.discoveryErrorKeywords])
       const [providerDraft, setProviderDraft] = useState(config.discoveryProvider)
       const [modelDraft, setModelDraft] = useState(config.discoveryModel)
+      const [discoveryPromptDraft, setDiscoveryPromptDraft] = useState(() => effectiveDiscoverySystemPrompt(config.discoverySystemPrompt))
       const [wordsQuery, setWordsQuery] = useState('')
       const [wordsPage, setWordsPage] = useState(0)
       const [guidanceDraft, setGuidanceDraft] = useState(() => effectiveGuidanceText(config.guidanceText))
@@ -1759,6 +1771,7 @@ window.__ModuleLoader__.load({
       const keywordsBaselineRef = useRef(savedKeywordsKey)
       const providerBaselineRef = useRef(config.discoveryProvider)
       const modelBaselineRef = useRef(config.discoveryModel)
+      const discoveryPromptBaselineRef = useRef(effectiveDiscoverySystemPrompt(config.discoverySystemPrompt))
       const guidanceBaselineRef = useRef(effectiveGuidanceText(config.guidanceText))
       const fileInputRef = useRef<HTMLInputElement | null>(null)
       const vaultBaselineRef = useRef(config.vaultPath)
@@ -1822,6 +1835,17 @@ window.__ModuleLoader__.load({
           return trimmed === previous || trimmed === config.discoveryModel ? config.discoveryModel : current
         })
       }, [config.discoveryModel])
+
+      useEffect(() => {
+        const effective = effectiveDiscoverySystemPrompt(config.discoverySystemPrompt)
+        const previous = discoveryPromptBaselineRef.current
+        if (effective === previous) return
+        discoveryPromptBaselineRef.current = effective
+        setDiscoveryPromptDraft(current => {
+          const trimmed = current.trim()
+          return trimmed === previous.trim() || trimmed === effective.trim() ? effective : current
+        })
+      }, [config.discoverySystemPrompt])
 
       useEffect(() => {
         const previous = vaultBaselineRef.current
@@ -1967,6 +1991,41 @@ window.__ModuleLoader__.load({
           setAutoBusy(current => current === 'guidanceText' ? null : current)
         }
       }, [config.guidanceText, form, snapshot?.revision, writable])
+
+      const commitDiscoverySystemPrompt = useCallback(async (raw: string): Promise<void> => {
+        if (!writable) return
+        const trimmed = raw.trim()
+        const value = trimmed.length === 0 || trimmed === DEFAULT_DISCOVERY_SYSTEM_PROMPT.trim() ? '' : trimmed
+        if (value === config.discoverySystemPrompt.trim()) {
+          setDiscoveryPromptDraft(effectiveDiscoverySystemPrompt(config.discoverySystemPrompt))
+          setFeedback(null)
+          return
+        }
+        setAutoBusy('discoverySystemPrompt')
+        setFeedback(null)
+        try {
+          let accepted = false
+          if (value === '') {
+            if (typeof form.unset === 'function') {
+              accepted = await form.unset('discoverySystemPrompt')
+            } else if (typeof form.mutate === 'function') {
+              accepted = await form.mutate([{ op: 'unset', path: ['discoverySystemPrompt'] }], snapshot?.revision)
+            } else if (typeof form.set === 'function') {
+              accepted = await form.set('discoverySystemPrompt', '')
+            }
+          } else if (typeof form.set === 'function') {
+            accepted = await form.set('discoverySystemPrompt', value)
+          } else if (typeof form.mutate === 'function') {
+            accepted = await form.mutate([{ op: 'set', path: ['discoverySystemPrompt'], value }], snapshot?.revision)
+          }
+          if (accepted) setDiscoveryPromptDraft(value === '' ? DEFAULT_DISCOVERY_SYSTEM_PROMPT : value)
+          setFeedback(accepted ? 'saved' : 'error')
+        } catch {
+          setFeedback('error')
+        } finally {
+          setAutoBusy(current => current === 'discoverySystemPrompt' ? null : current)
+        }
+      }, [config.discoverySystemPrompt, form, snapshot?.revision, writable])
 
       const resetWords = useCallback(async (): Promise<void> => {
         if (!writable) return
@@ -2417,6 +2476,41 @@ window.__ModuleLoader__.load({
         }),
       )
 
+      const discoveryPromptOverridden = isOverridden(snapshot?.user, 'discoverySystemPrompt')
+      const discoveryPromptIsDefault = config.discoverySystemPrompt.trim().length === 0
+      const discoveryPromptDirty = discoveryPromptDraft.trim() !== effectiveDiscoverySystemPrompt(config.discoverySystemPrompt).trim()
+      const discoveryPromptDisabled = controlsDisabled || autoBusy !== null || pending !== null
+      const discoveryPromptField = h('div', { className: 'dsh-filterer-field', 'data-dsh-filterer-field': 'discoverySystemPrompt' },
+        h('div', { className: 'dsh-filterer-field-head' },
+          h('span', { className: 'dsh-filterer-label' }, t('field.discoverySystemPrompt.label')),
+          discoveryPromptOverridden ? h(Tag, { tone: 'neutral' }, t('settings.overridden')) : null,
+        ),
+        h('p', { className: 'dsh-filterer-help' }, t('field.discoverySystemPrompt.help')),
+        controlsDisabled
+          ? h('p', { className: 'dsh-filterer-rule-note', 'data-dsh-filterer-discovery-prompt-text': '1' }, discoveryPromptDraft)
+          : h(InlineEditor, {
+              value: discoveryPromptDraft,
+              label: t('field.discoverySystemPrompt.label'),
+              onChange: (value: string) => { setDiscoveryPromptDraft(value); setFeedback(null) },
+              onSave: () => { void commitDiscoverySystemPrompt(discoveryPromptDraft) },
+              onCancel: () => { setDiscoveryPromptDraft(effectiveDiscoverySystemPrompt(config.discoverySystemPrompt)); setFeedback(null) },
+            }),
+        h('div', { className: 'dsh-filterer-inline' },
+          h(Button, {
+            variant: 'outline', size: 'sm',
+            disabled: discoveryPromptDisabled || !discoveryPromptDirty,
+            'data-dsh-filterer-discovery-prompt-save': '1',
+            onClick: () => { void commitDiscoverySystemPrompt(discoveryPromptDraft) },
+          }, t('field.discoverySystemPrompt.save')),
+          h(Button, {
+            variant: 'ghost', size: 'sm',
+            disabled: discoveryPromptDisabled || discoveryPromptIsDefault,
+            'data-dsh-filterer-discovery-prompt-reset': '1',
+            onClick: () => { void commitDiscoverySystemPrompt('') },
+          }, t('field.discoverySystemPrompt.reset')),
+        ),
+      )
+
       const discoveryGroup = h('div', { key: 'discovery', className: 'dsh-filterer-group', role: 'group', 'aria-labelledby': groupTitle('discovery'), 'data-dsh-filterer-group': 'discovery' },
         h('h3', { id: groupTitle('discovery'), className: 'dsh-filterer-title' }, t('group.discovery')),
         h(SwitchRow, {
@@ -2459,6 +2553,7 @@ window.__ModuleLoader__.load({
             }
           },
         }),
+        discoveryPromptField,
         h(ErrorKeywordsField, {
           t, baseId, rows: keywordRows,
           disabled: controlsDisabled || autoBusy !== null,

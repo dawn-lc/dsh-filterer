@@ -6,7 +6,9 @@ import { normalizeConfig } from '../dist/lib/config.js'
 import {
   buildDiscoveryPrompt,
   buildDiscoveryView,
+  DEFAULT_DISCOVERY_SYSTEM_PROMPT,
   DiscoveryCallError,
+  effectiveDiscoverySystemPrompt,
   extractDiscoveryKeywords,
   isXaiConnected,
   mergeDiscoveredKeywords,
@@ -124,6 +126,7 @@ function makeConfig(overrides = {}) {
     discoveryProvider: '',
     discoveryModel: '',
     discoveryErrorKeywords: [],
+    discoverySystemPrompt: '',
     discoveredWords: [],
     persist: false,
     registerCommand: false,
@@ -358,7 +361,7 @@ test('the extraction route is explicit when configured and falls back to xAI aut
   assert.equal(resolveDiscoveryRoute({}, 'scnet'), undefined)
 })
 
-test('the extraction prompt includes the redacted content view and strict JSON instructions', () => {
+test('the extraction system prompt carries the instructions and the user message carries the redacted view', () => {
   const view = buildDiscoveryView({
     provider: 'xai',
     model: 'grok-4.7',
@@ -381,11 +384,16 @@ test('the extraction prompt includes the redacted content view and strict JSON i
   assert.ok(!serialized.includes('SECRET-session'))
   assert.ok(!serialized.includes('replayState'))
 
+  assert.equal(effectiveDiscoverySystemPrompt(''), DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  assert.equal(effectiveDiscoverySystemPrompt('   '), DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  assert.equal(effectiveDiscoverySystemPrompt('  Custom instructions  '), 'Custom instructions')
+  assert.ok(DEFAULT_DISCOVERY_SYSTEM_PROMPT.includes('IGNORE every placeholder ID'))
+  assert.ok(DEFAULT_DISCOVERY_SYSTEM_PROMPT.includes('never output private-use-area characters'))
+  assert.ok(DEFAULT_DISCOVERY_SYSTEM_PROMPT.includes('exact, case-sensitive substring copied verbatim'))
+  assert.ok(DEFAULT_DISCOVERY_SYSTEM_PROMPT.includes('{"keywords": ["keyword one", "keyword two"]}'))
+
   const prompt = buildDiscoveryPrompt(view, 'Response incomplete: content_filter')
-  assert.ok(prompt.includes('IGNORE every placeholder ID'))
-  assert.ok(prompt.includes('never output private-use-area characters'))
-  assert.ok(prompt.includes('exact, case-sensitive substring copied verbatim'))
-  assert.ok(prompt.includes('{"keywords": ["keyword one", "keyword two"]}'))
+  assert.equal(prompt.includes('IGNORE every placeholder ID'), false)
   assert.ok(prompt.includes('--- BEGIN REDACTED REQUEST (JSON) ---'))
   assert.ok(prompt.includes('Response incomplete: content_filter'))
   assert.ok(prompt.includes('system with \uE000 token'))
@@ -431,9 +439,11 @@ test('a refused xAI request triggers a redacted Grok review and adds de-duplicat
   const config = makeConfig()
   const { llm, register, seen } = createLlm()
   let discoveryPrompt = ''
+  let reviewSystemPrompt = ''
   register('xai', async function* (options) {
     if (isDiscoveryCall(options)) {
       discoveryPrompt = options.messages[0].content[0].text
+      reviewSystemPrompt = options.system
       yield* textChunks('```json\n{"keywords":["Alice Smith","42 Main Street","SECRET","Alice Smith","\\uE001hidden","line\\nbreak"]}\n```')
       return
     }
@@ -468,14 +478,19 @@ test('a refused xAI request triggers a redacted Grok review and adds de-duplicat
   assert.equal(isDiscoveryCall(review), true)
   assert.equal(review.provider, 'xai')
   assert.equal(review.model, 'grok-4.7')
+  assert.equal(review.system, DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  assert.equal(review.messages[0].role, 'user')
   assert.equal(review.messages[0].content[0].text, discoveryPrompt)
   assert.ok(discoveryPrompt.includes('Alice Smith lives at 42 Main Street.'))
-  assert.ok(discoveryPrompt.includes('IGNORE every placeholder ID'))
+  assert.equal(discoveryPrompt.includes('IGNORE every placeholder ID'), false)
   // The instructions mention "placeholder"; it is also a sensitive word, so
-  // this proves the internal call bypassed redaction.
-  assert.ok(discoveryPrompt.includes('placeholder ID'))
+  // this proves the internal call bypassed redaction, including its system prompt.
+  assert.ok(reviewSystemPrompt.includes('IGNORE every placeholder ID'))
+  assert.ok(reviewSystemPrompt.includes('placeholder ID'))
   assert.equal(discoveryPrompt.includes('SECRET'), false)
+  assert.equal(reviewSystemPrompt.includes('SECRET'), false)
   assert.equal(discoveryPrompt.includes('INTERNAL_REPLAY_BLOB'), false)
+  assert.equal(reviewSystemPrompt.includes('INTERNAL_REPLAY_BLOB'), false)
   // The placeholder IDs shown to Grok are the same IDs the user's request used.
   assert.ok(discoveryPrompt.includes(sentToken))
   assert.match(discoveryPrompt, /[\uE000-\uE03F]/)
@@ -485,9 +500,11 @@ test('discovery still redacts the refused request when filtering is off for the 
   const config = makeConfig({ enabled: false, sensitiveWords: ['SECRET', 'placeholder'] })
   const { llm, register, seen } = createLlm()
   let discoveryPrompt = ''
+  let reviewSystemPrompt = ''
   register('xai', async function* (options) {
     if (isDiscoveryCall(options)) {
       discoveryPrompt = options.messages[0].content[0].text
+      reviewSystemPrompt = options.system
       yield* textChunks('{"keywords":["Alice Smith"]}')
       return
     }
@@ -507,9 +524,46 @@ test('discovery still redacts the refused request when filtering is off for the 
   assert.ok(discoveryPrompt.includes('Alice Smith lives at 42 Main Street.'))
   assert.equal(discoveryPrompt.includes('SECRET'), false)
   assert.match(discoveryPrompt, /[\uE000-\uE03F]/)
-  assert.ok(discoveryPrompt.includes('placeholder ID'))
+  // The internal call bypasses redaction for its system prompt too.
+  assert.equal(reviewSystemPrompt, DEFAULT_DISCOVERY_SYSTEM_PROMPT)
+  assert.ok(reviewSystemPrompt.includes('placeholder ID'))
   assert.deepEqual(config.sensitiveWords, ['SECRET', 'placeholder', 'Alice Smith'])
   assert.deepEqual(config.discoveredWords, ['Alice Smith'])
+})
+
+test('the review call uses a configurable system prompt and keeps the user message data-only', async (t) => {
+  const config = makeConfig({
+    enabled: false,
+    discoverySystemPrompt: '  Custom review instructions with placeholder ID. Return JSON.  ',
+  })
+  const { llm, register } = createLlm()
+  let reviewSystem = ''
+  let reviewUser = ''
+  register('xai', async function* (options) {
+    if (isDiscoveryCall(options)) {
+      reviewSystem = options.system
+      reviewUser = options.messages[0].content[0].text
+      yield* textChunks('{"keywords":["Custom Prompt Keyword"]}')
+      return
+    }
+    yield* refusalChunks()
+  }, ['grok-4.7'])
+  const harness = start(config, llm)
+  t.after(() => harness.dispose())
+
+  await collect(llm.stream(triggerOptions({ sessionId: 'custom-prompt' })))
+  await waitFor(() => harness.editor.calls === 1, 'custom system prompt review')
+  assert.equal(reviewSystem, 'Custom review instructions with placeholder ID. Return JSON.')
+  // The internal call bypasses redaction even when the custom prompt contains
+  // a sensitive word ("placeholder").
+  assert.ok(reviewSystem.includes('placeholder ID'))
+  assert.equal(reviewSystem.includes('IGNORE every placeholder ID'), false)
+  assert.equal(reviewUser.includes('Custom review instructions'), false)
+  assert.ok(reviewUser.includes('Alice Smith lives at 42 Main Street.'))
+  assert.equal(reviewUser.includes('SECRET'), false)
+  assert.match(reviewUser, /[\uE000-\uE03F]/)
+  assert.deepEqual(config.discoveredWords, ['Custom Prompt Keyword'])
+  assert.deepEqual(config.sensitiveWords, ['SECRET', 'placeholder', 'Custom Prompt Keyword'])
 })
 
 test('no discovery runs without xAI, when discovery is disabled, or for non-refusal failures', async (t) => {
@@ -1094,18 +1148,21 @@ test('config normalization accepts the discovery fields and validates them', () 
   assert.equal(defaults.discoveryProvider, '')
   assert.equal(defaults.discoveryModel, '')
   assert.deepEqual(defaults.discoveryErrorKeywords, [])
+  assert.equal(defaults.discoverySystemPrompt, '')
   assert.deepEqual(defaults.discoveredWords, [])
   const configured = normalizeConfig({
     discoveryEnabled: false,
     discoveryProvider: '  scnet  ',
     discoveryModel: '  deepseek-v4-extract  ',
     discoveryErrorKeywords: [' data_inspection_failed ', 'my-block', 'my-block', '  '],
+    discoverySystemPrompt: '  Custom system prompt  ',
     discoveredWords: ['Alice', 'Alice', 'Bob'],
   })
   assert.equal(configured.discoveryEnabled, false)
   assert.equal(configured.discoveryProvider, 'scnet')
   assert.equal(configured.discoveryModel, 'deepseek-v4-extract')
   assert.deepEqual(configured.discoveryErrorKeywords, ['data_inspection_failed', 'my-block'])
+  assert.equal(configured.discoverySystemPrompt, 'Custom system prompt')
   assert.deepEqual(configured.discoveredWords, ['Alice', 'Bob'])
   assert.throws(() => normalizeConfig({ discoveryEnabled: 'yes' }), /discoveryEnabled must be a boolean/)
   assert.throws(() => normalizeConfig({ discoveryProvider: 1 }), /discoveryProvider must be a string/)
@@ -1113,6 +1170,7 @@ test('config normalization accepts the discovery fields and validates them', () 
   assert.throws(() => normalizeConfig({ discoveryErrorKeywords: {} }), /discoveryErrorKeywords must be an array of strings/)
   assert.throws(() => normalizeConfig({ discoveryErrorKeywords: [''] }), /discoveryErrorKeywords must contain non-empty strings/)
   assert.throws(() => normalizeConfig({ discoveryErrorKeywords: [1] }), /discoveryErrorKeywords must contain non-empty strings/)
+  assert.throws(() => normalizeConfig({ discoverySystemPrompt: 1 }), /discoverySystemPrompt must be a string/)
   assert.throws(() => normalizeConfig({ discoveredWords: [''] }), /discoveredWords must contain non-empty strings/)
   assert.throws(() => normalizeConfig({ discoveredWords: [1] }), /discoveredWords must contain non-empty strings/)
   assert.throws(() => normalizeConfig({ discoveredWords: {} }), /discoveredWords must be an array of strings/)

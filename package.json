@@ -1,7 +1,7 @@
 {
   "name": "dsh-filterer",
-  "version": "1.6.0",
-  "description": "Transparent model-transport proxy that applies user-defined sensitive words and regex rules to all non-structural request content (system text, messages, tool results, schemas, tool-call arguments), replacing matches with random per-session Unicode private-use-area IDs and restoring them in responses. No built-in detection rules; supports session and workspace switches; optional auto-discovery sends a content-safety-refused request (re-redacted with the current rules) to a configurable extraction provider/model (xAI/Grok by default), asks for missing sensitive keywords as JSON, records them for human review, and accepts custom model-error keywords.",
+  "version": "1.7.0",
+  "description": "Transparent model-transport proxy that applies user-defined sensitive words and regex rules to all non-structural request content (system text, messages, tool results, schemas, tool-call arguments), replacing matches with random per-session Unicode private-use-area IDs and restoring them in responses. No built-in detection rules; supports session and workspace switches; optional auto-discovery sends a content-safety-refused request (re-redacted with the current rules) to a configurable extraction provider/model (xAI/Grok by default), asks for missing sensitive keywords as JSON, records them for human review, accepts custom model-error keywords, and lets you customize the review call's system prompt.",
   "author": "dawn-lc",
   "license": "MIT",
   "publishConfig": {

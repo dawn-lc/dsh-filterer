@@ -34,6 +34,8 @@ export interface Config {
   discoveryModel: string
   /** Extra keywords that mark a model error as a content-safety refusal and trigger discovery. */
   discoveryErrorKeywords: string[]
+  /** Optional custom system prompt for the keyword-extraction call; empty uses the built-in review prompt. */
+  discoverySystemPrompt: string
   /** Words added automatically by the discovery flow, kept separately for later human review. */
   discoveredWords: string[]
   persist: boolean
@@ -56,6 +58,7 @@ export const CONFIG_KEYS = [
   'discoveryProvider',
   'discoveryModel',
   'discoveryErrorKeywords',
+  'discoverySystemPrompt',
   'discoveredWords',
   'persist',
   'vaultPath',
@@ -191,6 +194,13 @@ function normalizeDiscoveryErrorKeywords(value: unknown): string[] {
   return [...seen]
 }
 
+/** Validate an optional custom system prompt for the keyword-extraction call. */
+function normalizeDiscoverySystemPrompt(value: unknown): string {
+  if (value === undefined) return ''
+  if (typeof value !== 'string') fail('discoverySystemPrompt must be a string')
+  return value.trim()
+}
+
 /**
  * Validate the user-facing plugin configuration and fill in defaults.
  * @param raw - configuration from the Loader row, or undefined.
@@ -219,6 +229,7 @@ export function normalizeConfig(raw?: unknown): Config {
     discoveryProvider: normalizeDiscoveryText(input.discoveryProvider, 'discoveryProvider'),
     discoveryModel: normalizeDiscoveryText(input.discoveryModel, 'discoveryModel'),
     discoveryErrorKeywords: normalizeDiscoveryErrorKeywords(input.discoveryErrorKeywords),
+    discoverySystemPrompt: normalizeDiscoverySystemPrompt(input.discoverySystemPrompt),
     discoveredWords: normalizeWords(input.discoveredWords, 'discoveredWords'),
     persist: readBoolean(input, 'persist', true),
     vaultPath: normalizeVaultPath(input.vaultPath),
