@@ -1,7 +1,7 @@
 import { Config as ConfigSchema } from "./lib/config-schema.js";
 import { readConfig, resolveStatePath, resolveVaultPath } from "./lib/config.js";
 import { registerFilterCommand, registerGuidance } from "./lib/control.js";
-import { XaiDiscovery } from "./lib/discovery.js";
+import { RefusalDiscovery } from "./lib/discovery.js";
 import { SensitiveFilterEngine } from "./lib/engine.js";
 import { RedactionMemo } from "./lib/memo.js";
 import { installLlmTransportProxy } from "./lib/network.js";
@@ -69,7 +69,7 @@ function apply(ctx, rawConfig) {
       resolveWorkspace
     }).enabled;
   };
-  const discovery = new XaiDiscovery({
+  const discovery = new RefusalDiscovery({
     ctx,
     getConfig: () => refreshConfig(),
     getEngine: () => {
@@ -82,6 +82,7 @@ function apply(ctx, rawConfig) {
   });
   const observer = {
     shouldObserve: () => discovery.canObserve(),
+    refusalKeywords: () => discovery.refusalKeywords(),
     onRefusal: (options, sessionKey, detail) => {
       discovery.handleRefusal(options, sessionKey, detail);
     }
@@ -89,7 +90,7 @@ function apply(ctx, rawConfig) {
   ctx.effect(() => installLlmTransportProxy(ctx, () => engine, shouldFilter, sessionKeyOf, observer), "dsh-filterer: model transport proxy");
   ctx.effect(() => () => {
     discovery.dispose();
-  }, "dsh-filterer: xAI sensitive-word discovery");
+  }, "dsh-filterer: sensitive-word discovery");
   if (currentConfig.registerCommand) registerFilterCommand(ctx, store, () => refreshConfig().enabled);
   if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor, () => refreshConfig().guidanceText);
 }

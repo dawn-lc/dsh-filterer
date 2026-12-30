@@ -26,9 +26,15 @@ export interface Config {
   caseSensitive: boolean
   sensitiveWords: string[]
   rules: NormalizedRule[]
-  /** Ask xAI Grok to extract missing sensitive words when a model request is refused by a content-safety filter. */
+  /** Ask an extraction model for missing sensitive words when a model request is refused by a content-safety filter. */
   discoveryEnabled: boolean
-  /** Words added automatically by the xAI discovery flow, kept separately for later human review. */
+  /** Provider route used for the keyword-extraction call; empty auto-detects an xAI/Grok route. */
+  discoveryProvider: string
+  /** Model id used for the keyword-extraction call; empty auto-selects from the provider. */
+  discoveryModel: string
+  /** Extra keywords that mark a model error as a content-safety refusal and trigger discovery. */
+  discoveryErrorKeywords: string[]
+  /** Words added automatically by the discovery flow, kept separately for later human review. */
   discoveredWords: string[]
   persist: boolean
   vaultPath: string | undefined
@@ -47,6 +53,9 @@ export const CONFIG_KEYS = [
   'sensitiveWords',
   'rules',
   'discoveryEnabled',
+  'discoveryProvider',
+  'discoveryModel',
+  'discoveryErrorKeywords',
   'discoveredWords',
   'persist',
   'vaultPath',
@@ -159,6 +168,29 @@ function normalizeGuidanceText(value: unknown): string {
   return value.trim()
 }
 
+/** Validate an optional discovery route or model override; empty means auto. */
+function normalizeDiscoveryText(value: unknown, field: 'discoveryProvider' | 'discoveryModel'): string {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') fail(`${field} must be a string`)
+  return value.trim()
+}
+
+/** Validate user-supplied model-error keywords; trim and de-duplicate them. */
+function normalizeDiscoveryErrorKeywords(value: unknown): string[] {
+  if (value === undefined) return []
+  const words = typeof value === 'string' ? [value] : value
+  if (!Array.isArray(words)) fail('discoveryErrorKeywords must be an array of strings')
+  const seen = new Set<string>()
+  for (const word of words) {
+    if (typeof word !== 'string' || word.length === 0) {
+      fail('discoveryErrorKeywords must contain non-empty strings')
+    }
+    const keyword = word.trim()
+    if (keyword.length > 0) seen.add(keyword)
+  }
+  return [...seen]
+}
+
 /**
  * Validate the user-facing plugin configuration and fill in defaults.
  * @param raw - configuration from the Loader row, or undefined.
@@ -179,10 +211,14 @@ export function normalizeConfig(raw?: unknown): Config {
     caseSensitive: readBoolean(input, 'caseSensitive', true),
     sensitiveWords: normalizeWords(input.sensitiveWords),
     rules: normalizeRules(input.rules),
-    // Discovery is an opt-out feature: once xAI is connected, refusals are
-    // reviewed automatically. It only ever sends the already-redacted request
-    // view to xAI's Grok endpoint.
+    // Discovery is an opt-out feature: once an eligible extraction model is
+    // available (auto-detected xAI/Grok by default, or the configured
+    // provider), refusals are reviewed automatically. It only ever sends the
+    // already-redacted request view to that model.
     discoveryEnabled: readBoolean(input, 'discoveryEnabled', true),
+    discoveryProvider: normalizeDiscoveryText(input.discoveryProvider, 'discoveryProvider'),
+    discoveryModel: normalizeDiscoveryText(input.discoveryModel, 'discoveryModel'),
+    discoveryErrorKeywords: normalizeDiscoveryErrorKeywords(input.discoveryErrorKeywords),
     discoveredWords: normalizeWords(input.discoveredWords, 'discoveredWords'),
     persist: readBoolean(input, 'persist', true),
     vaultPath: normalizeVaultPath(input.vaultPath),

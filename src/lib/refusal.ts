@@ -62,28 +62,45 @@ const REFUSAL_PATTERNS: readonly RegExp[] = [
   /\brefused\s+to\s+(?:answer|respond|generate|complete|help)\b/i,
 ]
 
-/** Whether an error/refusal message describes a content-safety refusal. */
-export function isContentSafetyRefusalMessage(message: unknown): boolean {
+function matchesExtraKeyword(value: unknown, extraKeywords: readonly string[] | undefined): boolean {
+  if (typeof value !== 'string' || value.length === 0 || extraKeywords === undefined || extraKeywords.length === 0) return false
+  const text = value.toLowerCase()
+  for (const keyword of extraKeywords) {
+    if (typeof keyword !== 'string') continue
+    const needle = keyword.trim().toLowerCase()
+    if (needle.length > 0 && text.includes(needle)) return true
+  }
+  return false
+}
+
+/**
+ * Whether an error/refusal message describes a content-safety refusal.
+ * User-supplied `extraKeywords` are matched first as case-insensitive
+ * substrings, so they can also override the transport-error exclusion below.
+ */
+export function isContentSafetyRefusalMessage(message: unknown, extraKeywords?: readonly string[]): boolean {
   if (typeof message !== 'string') return false
   const text = message.trim()
   if (text.length === 0) return false
+  if (matchesExtraKeyword(text, extraKeywords)) return true
   if (/\b(?:ECONNREFUSED|connection\s+refused)\b/i.test(text)) return false
   return REFUSAL_PATTERNS.some(pattern => pattern.test(text))
 }
 
-function refusalDetailFromReason(reason: unknown): string | undefined {
+function refusalDetailFromReason(reason: unknown, extraKeywords?: readonly string[]): string | undefined {
   if (!isPlainObject(reason)) return undefined
   const kind = typeof reason.kind === 'string' ? reason.kind : undefined
   const failure = isPlainObject(reason.failure) ? reason.failure : undefined
   const message = typeof failure?.message === 'string' ? failure.message : undefined
   const code = typeof failure?.code === 'string' ? failure.code : undefined
   if (kind === undefined || kind === 'error' || kind === 'aborted') {
-    if (isContentSafetyRefusalMessage(message)) return message!.trim()
-    if (isContentSafetyRefusalMessage(code)) return `${code!}${message !== undefined && message.length > 0 ? `: ${message}` : ''}`
+    if (isContentSafetyRefusalMessage(message, extraKeywords)) return message!.trim()
+    if (isContentSafetyRefusalMessage(code, extraKeywords)) return `${code!}${message !== undefined && message.length > 0 ? `: ${message}` : ''}`
     return undefined
   }
   // A merge-extensible provider-specific finish reason (for example
-  // `content-filter`) can name the refusal directly.
+  // `content-filter`) can name the refusal directly. Custom error keywords
+  // do not apply here, so a normal `stop`/`length` kind never matches.
   if (isContentSafetyRefusalMessage(kind)) {
     return `${kind}${message !== undefined && message.length > 0 ? `: ${message}` : ''}`
   }
@@ -91,21 +108,23 @@ function refusalDetailFromReason(reason: unknown): string | undefined {
 }
 
 /** Detail text when a stream `finish` chunk reports a content-safety refusal. */
-export function refusalDetailFromChunk(chunk: unknown): string | undefined {
+export function refusalDetailFromChunk(chunk: unknown, extraKeywords?: readonly string[]): string | undefined {
   if (!isPlainObject(chunk) || chunk.type !== 'finish') return undefined
-  return refusalDetailFromReason(chunk.reason)
+  return refusalDetailFromReason(chunk.reason, extraKeywords)
 }
 
 /** Detail text when an adapter stream throws a content-safety refusal. */
-export function refusalDetailFromError(error: unknown): string | undefined {
+export function refusalDetailFromError(error: unknown, extraKeywords?: readonly string[]): string | undefined {
   if (error === null || error === undefined) return undefined
   let message: string
   if (error instanceof Error) message = error.message
   else if (typeof error === 'string') message = error
   else if (isPlainObject(error) && typeof error.message === 'string') message = error.message
   else message = String(error)
-  const code = isPlainObject(error) && typeof error.code === 'string' ? error.code : undefined
-  if (isContentSafetyRefusalMessage(message)) return message.trim()
-  if (isContentSafetyRefusalMessage(code)) return `${code!}: ${message.trim()}`
+  const code = error !== null && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : undefined
+  if (isContentSafetyRefusalMessage(message, extraKeywords)) return message.trim()
+  if (isContentSafetyRefusalMessage(code, extraKeywords)) return `${code!}: ${message.trim()}`
   return undefined
 }

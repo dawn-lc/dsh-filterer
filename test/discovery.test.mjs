@@ -10,8 +10,9 @@ import {
   extractDiscoveryKeywords,
   isXaiConnected,
   mergeDiscoveredKeywords,
+  RefusalDiscovery,
+  resolveDiscoveryRoute,
   resolveXaiRoute,
-  XaiDiscovery,
 } from '../dist/lib/discovery.js'
 import {
   DISCOVERY_CALL,
@@ -120,6 +121,9 @@ function makeConfig(overrides = {}) {
     sensitiveWords: ['SECRET', 'placeholder'],
     rules: [],
     discoveryEnabled: true,
+    discoveryProvider: '',
+    discoveryModel: '',
+    discoveryErrorKeywords: [],
     discoveredWords: [],
     persist: false,
     registerCommand: false,
@@ -257,6 +261,31 @@ test('content-safety refusal wording is recognised while transport and unrelated
   }
 })
 
+test('custom model-error keywords extend refusal detection case-insensitively', () => {
+  assert.equal(isContentSafetyRefusalMessage('upstream rejected: My-Gateway-Blocked', ['my-gateway-blocked']), true)
+  assert.equal(isContentSafetyRefusalMessage('upstream rejected: My-Gateway-Blocked'), false)
+  assert.equal(isContentSafetyRefusalMessage('request failed', ['   ']), false)
+  assert.equal(isContentSafetyRefusalMessage('request failed', ['']), false)
+  assert.equal(isContentSafetyRefusalMessage('unrelated text', ['not-present']), false)
+  // A custom keyword may explicitly opt a transport message in.
+  assert.equal(isContentSafetyRefusalMessage('connect ECONNREFUSED 127.0.0.1:443', ['ECONNREFUSED']), true)
+  // Custom keywords match both the message and the failure code.
+  assert.equal(refusalDetailFromChunk({
+    type: 'finish',
+    reason: { kind: 'error', failure: { message: 'Provider said: CUSTOM-BLOCK', code: 'INVALID_REQUEST' } },
+  }, ['custom-block']), 'Provider said: CUSTOM-BLOCK')
+  assert.equal(refusalDetailFromChunk({
+    type: 'finish',
+    reason: { kind: 'error', failure: { message: 'request failed', code: 'MY_BLOCK_42' } },
+  }, ['my_block_42']), 'MY_BLOCK_42: request failed')
+  assert.equal(refusalDetailFromError(new Error('boom: custom-block'), ['custom-block']), 'boom: custom-block')
+  assert.equal(refusalDetailFromError(Object.assign(new Error('boom'), { code: 'CUSTOM_BLOCK' }), ['custom_block']), 'CUSTOM_BLOCK: boom')
+  assert.equal(refusalDetailFromError(new Error('boom: custom-block')), undefined)
+  // Normal finish kinds stay non-refusals even when a keyword matches their text.
+  assert.equal(refusalDetailFromChunk({ type: 'finish', reason: { kind: 'stop' } }, ['stop']), undefined)
+  assert.equal(refusalDetailFromChunk({ type: 'finish', reason: { kind: 'max-tokens' } }, ['max-tokens']), undefined)
+})
+
 test('refusal details are read from finish chunks and thrown errors', () => {
   assert.equal(
     refusalDetailFromChunk({ type: 'finish', reason: { kind: 'error', failure: { message: 'Response incomplete: content_filter', code: 'PI_AI_ERROR' } } }),
@@ -315,7 +344,21 @@ test('xAI routes are detected by route id or a custom xAI/Grok name', () => {
   assert.equal(resolveXaiRoute({ llm: { adapters: new Map([['p', { adapter, provider: { id: 'p', name: 'p' } }]]) } }), undefined)
 })
 
-test('the Grok prompt includes the redacted content view and strict JSON instructions', () => {
+test('the extraction route is explicit when configured and falls back to xAI auto-detection', () => {
+  const ctxWith = providers => ({ llm: { listProviders: () => providers } })
+  const providers = [{ id: 'scnet', name: 'SCNet' }, { id: 'xai', name: 'xAI' }]
+  assert.equal(resolveDiscoveryRoute(ctxWith(providers), ''), 'xai')
+  assert.equal(resolveDiscoveryRoute(ctxWith(providers), undefined), 'xai')
+  assert.equal(resolveDiscoveryRoute(ctxWith(providers), '  scnet  '), 'scnet')
+  assert.equal(resolveDiscoveryRoute(ctxWith(providers), 'xai'), 'xai')
+  assert.equal(resolveDiscoveryRoute(ctxWith(providers), 'missing-route'), undefined)
+  // Without an xAI route an explicit provider still allows discovery.
+  assert.equal(resolveDiscoveryRoute(ctxWith([{ id: 'scnet', name: 'SCNet' }]), 'scnet'), 'scnet')
+  assert.equal(resolveDiscoveryRoute(ctxWith([{ id: 'scnet', name: 'SCNet' }]), ''), undefined)
+  assert.equal(resolveDiscoveryRoute({}, 'scnet'), undefined)
+})
+
+test('the extraction prompt includes the redacted content view and strict JSON instructions', () => {
   const view = buildDiscoveryView({
     provider: 'xai',
     model: 'grok-4.7',
@@ -624,6 +667,66 @@ test('provider data-inspection errors trigger discovery in finish errors and thr
   }
 })
 
+test('custom model-error keywords trigger discovery without built-in wording', async (t) => {
+  // Finish error without built-in refusal wording; only the custom keyword matches (case-insensitively).
+  {
+    const config = makeConfig({ discoveryErrorKeywords: ['My-Gateway-Blocked'] })
+    const { llm, register, seen } = createLlm()
+    register('xai', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        yield* textChunks('{"keywords":["Custom Keyword Hit"]}')
+        return
+      }
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: '400 upstream rejected: my-gateway-blocked', code: 'INVALID_REQUEST' } } }
+    }, ['grok-4.7'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+    await collect(llm.stream(triggerOptions({ sessionId: 'custom-1' })))
+    await waitFor(() => harness.editor.calls === 1, 'custom keyword discovery')
+    assert.equal(seen.length, 2)
+    assert.deepEqual(config.discoveredWords, ['Custom Keyword Hit'])
+  }
+
+  // Control: without the custom keyword the same error is not a refusal.
+  {
+    const config = makeConfig()
+    const { llm, register, seen } = createLlm()
+    register('xai', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        yield* textChunks('{"keywords":["Should Not Appear"]}')
+        return
+      }
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: '400 upstream rejected: my-gateway-blocked', code: 'INVALID_REQUEST' } } }
+    }, ['grok-4.7'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+    await collect(llm.stream(triggerOptions({ sessionId: 'custom-2' })))
+    await delay(20)
+    assert.equal(harness.editor.calls, 0)
+    assert.equal(seen.length, 1)
+    assert.deepEqual(config.discoveredWords, [])
+  }
+
+  // A custom keyword also matches a thrown error's code.
+  {
+    const config = makeConfig({ discoveryErrorKeywords: ['gateway_blocked'] })
+    const { llm, register, seen } = createLlm()
+    register('xai', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        yield* textChunks('{"keywords":["Code Keyword Hit"]}')
+        return
+      }
+      throw Object.assign(new Error('request failed'), { code: 'GATEWAY_BLOCKED' })
+    }, ['grok-4.7'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+    await assert.rejects(() => collect(llm.stream(triggerOptions({ sessionId: 'custom-3' }))), /request failed/)
+    await waitFor(() => harness.editor.calls === 1, 'code keyword discovery')
+    assert.equal(seen.length, 2)
+    assert.deepEqual(config.discoveredWords, ['Code Keyword Hit'])
+  }
+})
+
 test('identical refusals are reviewed once; new or different refusals are reviewed again', async (t) => {
   const config = makeConfig()
   const { llm, register, seen } = createLlm()
@@ -651,15 +754,24 @@ test('identical refusals are reviewed once; new or different refusals are review
   assert.equal(seen.length, 3)
   assert.equal(harness.editor.calls, 1)
 
+  // Switching the extraction model starts a new review scope for the same refusal.
+  config.discoveryModel = 'grok-4.7-alt'
+  await collect(llm.stream(first))
+  await waitFor(() => reviewCount === 2, 'review with a new extraction model')
+  await waitFor(() => harness.editor.calls === 2, 'write after the new-model review')
+  assert.equal(seen.length, 5)
+  assert.equal(seen[4].options.model, 'grok-4.7-alt')
+  assert.deepEqual(config.discoveredWords, ['Alice Smith', '42 Main Street'])
+
   await collect(llm.stream(triggerOptions({
     messages: [{ role: 'user', content: [{ type: 'text', text: 'Another request with SECRET and Bob Jones.' }] }],
   })))
-  await waitFor(() => reviewCount === 2, 'second review')
-  await waitFor(() => harness.editor.calls === 2, 'second write')
+  await waitFor(() => reviewCount === 3, 'second review')
+  await waitFor(() => harness.editor.calls === 3, 'second write')
   assert.deepEqual(config.discoveredWords, ['Alice Smith', '42 Main Street', 'Bob Jones'])
 })
 
-test('the Grok model defaults to the first xAI model for non-xAI requests and uses a custom xAI route', async (t) => {
+test('the extraction model defaults to the first xAI model for non-xAI requests and uses a custom xAI route', async (t) => {
   // Triggering request is on another provider; discovery goes to the xAI route.
   {
     const config = makeConfig({ enabled: false })
@@ -701,7 +813,106 @@ test('the Grok model defaults to the first xAI model for non-xAI requests and us
   }
 })
 
-test('failed Grok reviews do not change configuration and retry only on transient failures', async (t) => {
+test('auto-discovery uses the configured provider and model without xAI', async (t) => {
+  const config = makeConfig({
+    enabled: false,
+    discoveryProvider: 'scnet',
+    discoveryModel: 'deepseek-v4-extract',
+  })
+  const { llm, register, seen } = createLlm()
+  register('p', async function* () {
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: DATA_INSPECTION_ERROR, code: 'INVALID_REQUEST' } } }
+  }, ['m'])
+  let prompt = ''
+  register('scnet', async function* (options) {
+    if (isDiscoveryCall(options)) {
+      prompt = options.messages[0].content[0].text
+      yield* textChunks('{"keywords":["Alice Smith"]}')
+      return
+    }
+    throw new Error('the extraction provider should only receive the review call in this test')
+  }, ['some-model', 'deepseek-v4-extract'])
+  const harness = start(config, llm)
+  t.after(() => harness.dispose())
+
+  await collect(llm.stream(triggerOptions({ provider: 'p', model: 'm', sessionId: 's-configured' })))
+  await waitFor(() => harness.editor.calls === 1, 'configured-provider discovery')
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].provider, 'p')
+  assert.equal(isDiscoveryCall(seen[1].options), true)
+  assert.equal(seen[1].provider, 'scnet')
+  assert.equal(seen[1].options.provider, 'scnet')
+  assert.equal(seen[1].options.model, 'deepseek-v4-extract')
+  assert.ok(prompt.includes('Alice Smith lives at 42 Main Street.'))
+  assert.equal(prompt.includes('SECRET'), false)
+  assert.deepEqual(config.discoveredWords, ['Alice Smith'])
+  assert.deepEqual(config.sensitiveWords, ['SECRET', 'placeholder', 'Alice Smith'])
+})
+
+test('a configured provider without a model reuses the trigger model or picks a grok model first', async (t) => {
+  // Trigger on another provider: the first grok model of the configured provider is used.
+  {
+    const config = makeConfig({ enabled: false, discoveryProvider: 'scnet', discoveryModel: '' })
+    const { llm, register, seen } = createLlm()
+    register('p', async function* () { yield* refusalChunks() }, ['m'])
+    register('scnet', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        yield* textChunks('{"keywords":["Scnet Keyword"]}')
+        return
+      }
+      throw new Error('the extraction provider should only receive the review call in this test')
+    }, ['other-model', 'grok-mini'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+    await collect(llm.stream(triggerOptions({ provider: 'p', model: 'm', sessionId: 's-model-1' })))
+    await waitFor(() => harness.editor.calls === 1, 'review via first grok model')
+    const review = seen.find(entry => isDiscoveryCall(entry.options))
+    assert.ok(review)
+    assert.equal(review.provider, 'scnet')
+    assert.equal(review.options.model, 'grok-mini')
+    assert.deepEqual(config.discoveredWords, ['Scnet Keyword'])
+  }
+
+  // Trigger on the configured provider itself: its model is reused.
+  {
+    const config = makeConfig({ enabled: false, discoveryProvider: 'scnet', discoveryModel: '' })
+    const { llm, register, seen } = createLlm()
+    register('scnet', async function* (options) {
+      if (isDiscoveryCall(options)) {
+        yield* textChunks('{"keywords":["Same Provider Keyword"]}')
+        return
+      }
+      yield* refusalChunks()
+    }, ['other-model', 'grok-mini'])
+    const harness = start(config, llm)
+    t.after(() => harness.dispose())
+    await collect(llm.stream(triggerOptions({ provider: 'scnet', model: 'other-model', sessionId: 's-model-2' })))
+    await waitFor(() => harness.editor.calls === 1, 'review via trigger model')
+    const review = seen.find(entry => isDiscoveryCall(entry.options))
+    assert.ok(review)
+    assert.equal(review.provider, 'scnet')
+    assert.equal(review.options.model, 'other-model')
+    assert.deepEqual(config.discoveredWords, ['Same Provider Keyword'])
+  }
+})
+
+test('an unknown configured provider disables discovery without falling back to xAI', async (t) => {
+  const config = makeConfig({ discoveryProvider: 'missing-provider' })
+  const { llm, register, seen } = createLlm()
+  register('xai', async function* (options) {
+    if (isDiscoveryCall(options)) yield* textChunks('{"keywords":["Should Not Appear"]}')
+    else yield* refusalChunks()
+  }, ['grok-4.7'])
+  const harness = start(config, llm)
+  t.after(() => harness.dispose())
+  await collect(llm.stream(triggerOptions()))
+  await delay(20)
+  assert.equal(harness.editor.calls, 0)
+  assert.equal(seen.length, 1)
+  assert.deepEqual(config.discoveredWords, [])
+})
+
+test('failed extraction reviews do not change configuration and retry only on transient failures', async (t) => {
   // Transient failure: the same refusal may be reviewed again.
   {
     const config = makeConfig()
@@ -880,20 +1091,34 @@ test('a request without an explicit session id is still redacted and reviewed', 
 test('config normalization accepts the discovery fields and validates them', () => {
   const defaults = normalizeConfig({})
   assert.equal(defaults.discoveryEnabled, true)
+  assert.equal(defaults.discoveryProvider, '')
+  assert.equal(defaults.discoveryModel, '')
+  assert.deepEqual(defaults.discoveryErrorKeywords, [])
   assert.deepEqual(defaults.discoveredWords, [])
   const configured = normalizeConfig({
     discoveryEnabled: false,
+    discoveryProvider: '  scnet  ',
+    discoveryModel: '  deepseek-v4-extract  ',
+    discoveryErrorKeywords: [' data_inspection_failed ', 'my-block', 'my-block', '  '],
     discoveredWords: ['Alice', 'Alice', 'Bob'],
   })
   assert.equal(configured.discoveryEnabled, false)
+  assert.equal(configured.discoveryProvider, 'scnet')
+  assert.equal(configured.discoveryModel, 'deepseek-v4-extract')
+  assert.deepEqual(configured.discoveryErrorKeywords, ['data_inspection_failed', 'my-block'])
   assert.deepEqual(configured.discoveredWords, ['Alice', 'Bob'])
   assert.throws(() => normalizeConfig({ discoveryEnabled: 'yes' }), /discoveryEnabled must be a boolean/)
+  assert.throws(() => normalizeConfig({ discoveryProvider: 1 }), /discoveryProvider must be a string/)
+  assert.throws(() => normalizeConfig({ discoveryModel: [] }), /discoveryModel must be a string/)
+  assert.throws(() => normalizeConfig({ discoveryErrorKeywords: {} }), /discoveryErrorKeywords must be an array of strings/)
+  assert.throws(() => normalizeConfig({ discoveryErrorKeywords: [''] }), /discoveryErrorKeywords must contain non-empty strings/)
+  assert.throws(() => normalizeConfig({ discoveryErrorKeywords: [1] }), /discoveryErrorKeywords must contain non-empty strings/)
   assert.throws(() => normalizeConfig({ discoveredWords: [''] }), /discoveredWords must contain non-empty strings/)
   assert.throws(() => normalizeConfig({ discoveredWords: [1] }), /discoveredWords must contain non-empty strings/)
   assert.throws(() => normalizeConfig({ discoveredWords: {} }), /discoveredWords must be an array of strings/)
 })
 
-test('XaiDiscovery reports pending jobs and disposes cleanly', async (t) => {
+test('RefusalDiscovery reports pending jobs and disposes cleanly', async (t) => {
   const config = makeConfig()
   const { llm, register } = createLlm()
   register('xai', async function* (options) {
@@ -908,7 +1133,7 @@ test('XaiDiscovery reports pending jobs and disposes cleanly', async (t) => {
   // apply installs the proxy; the discovery object created inside is not
   // reachable here, so exercise the exported class directly with the proxied
   // harness context as well.
-  const direct = new XaiDiscovery({
+  const direct = new RefusalDiscovery({
     ctx,
     getConfig: () => normalizeConfig(config),
     getEngine: () => {
@@ -921,6 +1146,6 @@ test('XaiDiscovery reports pending jobs and disposes cleanly', async (t) => {
   direct.handleRefusal(triggerOptions(), 's1', 'Response incomplete: content_filter')
   await direct.pending()
   assert.equal(editor.calls, 0)
-  assert.ok(direct instanceof XaiDiscovery)
+  assert.ok(direct instanceof RefusalDiscovery)
   assert.ok(DiscoveryCallError.prototype instanceof Error)
 })

@@ -232,10 +232,22 @@
     "field.sensitiveWords.page": "Page {page} of {pages}",
     "field.sensitiveWords.previous": "Previous page",
     "field.sensitiveWords.next": "Next page",
-    "field.discoveryEnabled.label": "Auto-discover words with xAI Grok",
-    "field.discoveryEnabled.help": "When xAI is connected and a model request triggers a content-safety refusal, the request is redacted with the current rules and sent to Grok, which is asked to ignore already-redacted IDs and return the keywords that should be redacted as JSON. New keywords are de-duplicated into the sensitive words list and recorded below for review. Turning this off stops the monitoring.",
+    "field.discoveryEnabled.label": "Auto-discover words from model errors",
+    "field.discoveryEnabled.help": "When enabled and the extraction model below is available, a model request whose response fails with a content-safety refusal (built-in patterns or your custom error keywords) is re-redacted with the current rules and sent to the extraction model, which is asked to ignore already-redacted IDs and return the keywords that should be redacted as JSON. New keywords are de-duplicated into the sensitive words list and recorded below for review. Turning this off stops the monitoring.",
+    "field.discoveryProvider.label": "Extraction model provider",
+    "field.discoveryProvider.help": "Provider route used for the keyword-extraction call (for example xai or a custom provider route). Leave empty to auto-detect an xAI/Grok route. The provider must be configured and available in DSH; changes save on blur or Enter.",
+    "field.discoveryProvider.placeholder": "Auto (xAI/Grok)",
+    "field.discoveryModel.label": "Extraction model",
+    "field.discoveryModel.help": "Model id used for the keyword-extraction call. Leave empty to auto-select: the refused request model when the same provider handled it, otherwise a grok model or the first available model of that provider. Changes save on blur or Enter.",
+    "field.discoveryModel.placeholder": "Auto",
+    "field.discoveryErrorKeywords.label": "Custom model error keywords",
+    "field.discoveryErrorKeywords.help": "Extra keywords that mark a model error as a content-safety refusal and trigger auto-discovery. Matching is case-insensitive substring matching against the error message and error code; the built-in refusal patterns always stay active. One keyword per field; changes save automatically.",
+    "field.discoveryErrorKeywords.add": "Add keyword",
+    "field.discoveryErrorKeywords.remove": "Remove keyword",
+    "field.discoveryErrorKeywords.removeAria": "Remove model error keyword {index}",
+    "field.discoveryErrorKeywords.empty": "No custom model error keywords yet.",
     "field.discoveredWords.label": "Auto-discovered words for review",
-    "field.discoveredWords.help": "Words added by the xAI discovery flow are recorded here separately so you can review them later. Removing a record only clears this review slot; it does not remove the word from the sensitive words list.",
+    "field.discoveredWords.help": "Words added by the auto-discovery flow are recorded here separately so you can review them later. Removing a record only clears this review slot; it does not remove the word from the sensitive words list.",
     "field.discoveredWords.empty": "No auto-discovered words yet.",
     "field.discoveredWords.count": "Records: {count}",
     "field.discoveredWords.remove": "Remove record",
@@ -330,7 +342,7 @@
     saving: "Saving…",
     saved: "Saved.",
     saveFailed: "Save failed. Check the values and try again.",
-    note: "Switches, sensitive words, guidance text and paths save automatically. Rules use their own Save rules button. Storage and command settings restart the plugin.",
+    note: "Switches, sensitive words, discovery provider/model, error keywords, guidance text and paths save automatically. Rules use their own Save rules button. Storage and command settings restart the plugin.",
     "settings.overridden": "Overridden",
     "settings.reset": "Reset to default",
     "settings.invalid": "Enter a valid value"
@@ -359,10 +371,22 @@
     "field.sensitiveWords.page": "第 {page} / {pages} 页",
     "field.sensitiveWords.previous": "上一页",
     "field.sensitiveWords.next": "下一页",
-    "field.discoveryEnabled.label": "由 xAI Grok 自动发现敏感词",
-    "field.discoveryEnabled.help": "已接入 xAI 时，若模型请求触发内容安全拒答，会按当前脱敏方案脱敏该请求并发送给 Grok，要求它忽略已脱敏的 ID、以 JSON 返回应被脱敏的关键词。新关键词去重后加入敏感词列表，同时记录在下方槽位供人工核查。关闭后不再监测。",
+    "field.discoveryEnabled.label": "从模型报错自动发现敏感词",
+    "field.discoveryEnabled.help": "开启且下方提取模型可用时，若模型请求因内容安全拒答而失败（命中内置识别或自定义报错关键词），会按当前脱敏方案重新脱敏该请求并发送给提取模型，要求它忽略已脱敏的 ID、以 JSON 返回应被脱敏的关键词。新关键词去重后加入敏感词列表，同时记录在下方槽位供人工核查。关闭后不再监测。",
+    "field.discoveryProvider.label": "提取关键词模型供应商",
+    "field.discoveryProvider.help": "用于提取关键词调用的供应商路由（例如 xai 或自定义供应商路由）。留空时自动检测 xAI/Grok 路由。该供应商必须在 DSH 中已配置且可用；失焦或按 Enter 保存。",
+    "field.discoveryProvider.placeholder": "自动（xAI/Grok）",
+    "field.discoveryModel.label": "提取关键词模型",
+    "field.discoveryModel.help": "用于提取关键词调用的模型 ID。留空时自动选择：触发请求的供应商与上面一致时沿用触发模型，否则优先 grok 模型，再否则使用该供应商的首个可用模型。失焦或按 Enter 保存。",
+    "field.discoveryModel.placeholder": "自动",
+    "field.discoveryErrorKeywords.label": "自定义模型报错关键词",
+    "field.discoveryErrorKeywords.help": "额外把模型报错判定为内容安全拒答并触发自动发现的关键词。按不区分大小写的子串匹配错误消息与错误码；内置拒答识别始终生效。每项一个关键词，修改自动保存。",
+    "field.discoveryErrorKeywords.add": "添加关键词",
+    "field.discoveryErrorKeywords.remove": "删除关键词",
+    "field.discoveryErrorKeywords.removeAria": "删除第 {index} 个模型报错关键词",
+    "field.discoveryErrorKeywords.empty": "暂无自定义模型报错关键词。",
     "field.discoveredWords.label": "自动发现的敏感词（待人工核查）",
-    "field.discoveredWords.help": "由上述自动发现流程加入敏感词列表的词会单独记录在这里，便于后期人工核查。移除记录只会清空这个核查槽位，不会从敏感词列表中删除该词；如需停用，请在上方敏感词列表中删除。",
+    "field.discoveredWords.help": "由自动发现流程加入敏感词列表的词会单独记录在这里，便于后期人工核查。移除记录只会清空这个核查槽位，不会从敏感词列表中删除该词；如需停用，请在上方敏感词列表中删除。",
     "field.discoveredWords.empty": "暂无自动发现的敏感词。",
     "field.discoveredWords.count": "共 {count} 条",
     "field.discoveredWords.remove": "移除记录",
@@ -457,7 +481,7 @@
     saving: "保存中…",
     saved: "已保存。",
     saveFailed: "保存失败，请检查输入后重试。",
-    note: "开关、敏感词、提示词与路径会自动保存；规则使用自己的「保存规则」按钮。存储与命令设置会重启插件。",
+    note: "开关、敏感词、自动发现的供应商/模型、报错关键词、提示词与路径会自动保存；规则使用自己的「保存规则」按钮。存储与命令设置会重启插件。",
     "settings.overridden": "已覆盖",
     "settings.reset": "恢复默认",
     "settings.invalid": "请输入有效值"
@@ -543,6 +567,9 @@
       sensitiveWords: Array.isArray(source.sensitiveWords) ? source.sensitiveWords.filter((word) => typeof word === "string") : [],
       rules: Array.isArray(source.rules) ? source.rules : [],
       discoveryEnabled: bool("discoveryEnabled", true),
+      discoveryProvider: typeof source.discoveryProvider === "string" ? source.discoveryProvider : "",
+      discoveryModel: typeof source.discoveryModel === "string" ? source.discoveryModel : "",
+      discoveryErrorKeywords: Array.isArray(source.discoveryErrorKeywords) ? source.discoveryErrorKeywords.filter((word) => typeof word === "string" && word.length > 0) : [],
       discoveredWords: Array.isArray(source.discoveredWords) ? source.discoveredWords.filter((word) => typeof word === "string" && word.length > 0) : [],
       persist: bool("persist", true),
       vaultPath: typeof source.vaultPath === "string" ? source.vaultPath : "",
@@ -1128,6 +1155,117 @@
           )
         );
       }
+      function DiscoveryTextRow(props) {
+        const { t, baseId, field, labelKey, helpKey, placeholderKey, value, invalid, disabled, onChange, onFocus, onBlur, onKeyDown } = props;
+        const inputId = `${baseId}-${field}`;
+        const labelId = `${inputId}-label`;
+        const helpId = `${inputId}-help`;
+        const errorId = `${inputId}-error`;
+        return h(
+          "div",
+          { className: "dsh-filterer-path-field", "data-dsh-filterer-discovery-field": field },
+          h(
+            "div",
+            { className: "dsh-filterer-row" },
+            h(
+              "div",
+              { className: "dsh-filterer-copy" },
+              h("label", { id: labelId, htmlFor: inputId, className: "dsh-filterer-label" }, t(labelKey)),
+              h("p", { id: helpId, className: "dsh-filterer-help" }, t(helpKey))
+            ),
+            h(Input, {
+              id: inputId,
+              className: "dsh-filterer-path-input" + (invalid ? " dsh-filterer-path-invalid" : "") + (disabled ? " dsh-filterer-path-disabled" : ""),
+              type: "text",
+              value,
+              placeholder: t(placeholderKey),
+              disabled,
+              spellCheck: false,
+              autoComplete: "off",
+              "aria-invalid": invalid || void 0,
+              "aria-describedby": invalid ? `${helpId} ${errorId}` : helpId,
+              onChange: (event) => onChange(event.target.value),
+              onFocus,
+              onBlur,
+              onKeyDown
+            })
+          ),
+          invalid ? h("p", { id: errorId, className: "dsh-filterer-field-error", role: "alert" }, t("settings.invalid")) : null
+        );
+      }
+      function ErrorKeywordsField(props) {
+        const { t, baseId, rows, disabled, onEdit, onRemove, onAdd, onCommit } = props;
+        const labelId = `${baseId}-keywords-label`;
+        const helpId = `${baseId}-keywords-help`;
+        return h(
+          "div",
+          {
+            className: "dsh-filterer-field",
+            "data-dsh-filterer-field": "discoveryErrorKeywords",
+            onBlur: (event) => {
+              const related = event?.relatedTarget;
+              if (related !== null && related !== void 0 && typeof event?.currentTarget?.contains === "function" && event.currentTarget.contains(related)) return;
+              onCommit();
+            },
+            onKeyDown: (event) => {
+              if (event.key !== "Enter") return;
+              const target = event?.target;
+              if (target?.tagName === "BUTTON") return;
+              event.preventDefault();
+              onCommit();
+            }
+          },
+          h(
+            "div",
+            { className: "dsh-filterer-field-head" },
+            h("span", { id: labelId, className: "dsh-filterer-label" }, t("field.discoveryErrorKeywords.label")),
+            h("span", { className: "dsh-filterer-grow", "aria-hidden": "true" }),
+            h(Button, {
+              variant: "ghost",
+              size: "sm",
+              disabled,
+              "data-dsh-filterer-keywords-add": "1",
+              "aria-describedby": helpId,
+              onClick: onAdd
+            }, t("field.discoveryErrorKeywords.add"))
+          ),
+          h("p", { id: helpId, className: "dsh-filterer-help" }, t("field.discoveryErrorKeywords.help")),
+          rows.length === 0 ? h("p", { className: "dsh-filterer-help", "data-dsh-filterer-keywords-empty": "1" }, t("field.discoveryErrorKeywords.empty")) : h(
+            "div",
+            { className: "dsh-filterer-stack", role: "list", "aria-labelledby": labelId, "data-dsh-filterer-keyword-list": "1" },
+            rows.map((word, index) => h(
+              "div",
+              {
+                key: index,
+                className: "dsh-filterer-list-row",
+                role: "listitem",
+                "data-keyword-index": index
+              },
+              h(Input, {
+                className: "dsh-filterer-list-control",
+                value: word,
+                disabled,
+                spellCheck: false,
+                autoComplete: "off",
+                "aria-label": `${t("field.discoveryErrorKeywords.label")} ${index + 1}`,
+                "aria-describedby": helpId,
+                "data-dsh-filterer-keyword-input": index,
+                onChange: (event) => onEdit(index, event.target.value)
+              }),
+              h(Button, {
+                variant: "ghost",
+                size: "sm",
+                icon: h(IconTrashOutlineRegular),
+                "aria-label": t("field.discoveryErrorKeywords.removeAria", { index: index + 1 }),
+                title: t("field.discoveryErrorKeywords.remove"),
+                disabled,
+                "data-dsh-filterer-keyword-remove": index,
+                onClick: () => onRemove(index)
+              })
+            ))
+          )
+        );
+      }
       function DiscoveredField(props) {
         const { t, baseId, rows, disabled, onRemove, onClear } = props;
         const labelId = `${baseId}-discovered-label`;
@@ -1556,8 +1694,12 @@
         const writable = ready && snapshot?.writable === true;
         const config = normalizeConfigValue(snapshot?.value);
         const savedWordsKey = config.sensitiveWords.join("\n");
+        const savedKeywordsKey = config.discoveryErrorKeywords.join("\n");
         const savedRulesSignature = JSON.stringify({ rules: config.rules, exampleRule: config.exampleRule });
         const [wordsRows, setWordsRows] = useState(() => wordsFromConfig(config.sensitiveWords));
+        const [keywordRows, setKeywordRows] = useState(() => [...config.discoveryErrorKeywords]);
+        const [providerDraft, setProviderDraft] = useState(config.discoveryProvider);
+        const [modelDraft, setModelDraft] = useState(config.discoveryModel);
         const [wordsQuery, setWordsQuery] = useState("");
         const [wordsPage, setWordsPage] = useState(0);
         const [guidanceDraft, setGuidanceDraft] = useState(() => effectiveGuidanceText(config.guidanceText));
@@ -1575,7 +1717,12 @@
         const [feedback, setFeedback] = useState(null);
         const [vaultInvalid, setVaultInvalid] = useState(false);
         const [stateInvalid, setStateInvalid] = useState(false);
+        const [providerInvalid, setProviderInvalid] = useState(false);
+        const [modelInvalid, setModelInvalid] = useState(false);
         const wordsBaselineRef = useRef(savedWordsKey);
+        const keywordsBaselineRef = useRef(savedKeywordsKey);
+        const providerBaselineRef = useRef(config.discoveryProvider);
+        const modelBaselineRef = useRef(config.discoveryModel);
         const guidanceBaselineRef = useRef(effectiveGuidanceText(config.guidanceText));
         const fileInputRef = useRef(null);
         const vaultBaselineRef = useRef(config.vaultPath);
@@ -1601,6 +1748,33 @@
             return missing.length === 0 ? current : [...current, ...missing];
           });
         }, [savedWordsKey]);
+        useEffect(() => {
+          const previous = keywordsBaselineRef.current;
+          if (savedKeywordsKey === previous) return;
+          keywordsBaselineRef.current = savedKeywordsKey;
+          setKeywordRows((current) => {
+            const currentKey = normalizeWords(current).join("\n");
+            return currentKey === previous || currentKey === savedKeywordsKey ? [...config.discoveryErrorKeywords] : current;
+          });
+        }, [savedKeywordsKey]);
+        useEffect(() => {
+          const previous = providerBaselineRef.current;
+          if (config.discoveryProvider === previous) return;
+          providerBaselineRef.current = config.discoveryProvider;
+          setProviderDraft((current) => {
+            const trimmed = current.trim();
+            return trimmed === previous || trimmed === config.discoveryProvider ? config.discoveryProvider : current;
+          });
+        }, [config.discoveryProvider]);
+        useEffect(() => {
+          const previous = modelBaselineRef.current;
+          if (config.discoveryModel === previous) return;
+          modelBaselineRef.current = config.discoveryModel;
+          setModelDraft((current) => {
+            const trimmed = current.trim();
+            return trimmed === previous || trimmed === config.discoveryModel ? config.discoveryModel : current;
+          });
+        }, [config.discoveryModel]);
         useEffect(() => {
           const previous = vaultBaselineRef.current;
           if (config.vaultPath === previous) return;
@@ -1771,6 +1945,62 @@
           }, 700);
           return () => clearTimeout(timer);
         }, [ready, writable, autoBusy, wordsRows, savedWordsKey, saveWords]);
+        const saveKeywords = useCallback(async (rows) => {
+          if (!writable) return;
+          const keywords = normalizeWords(rows);
+          if (keywords.join("\n") === savedKeywordsKey) return;
+          setAutoBusy("discoveryErrorKeywords");
+          setFeedback(null);
+          try {
+            let accepted = false;
+            if (typeof form.set === "function") {
+              accepted = await form.set("discoveryErrorKeywords", keywords);
+            } else if (typeof form.mutate === "function") {
+              accepted = await form.mutate([{ op: "set", path: ["discoveryErrorKeywords"], value: keywords }], snapshot?.revision);
+            }
+            setFeedback(accepted ? "saved" : "error");
+          } catch {
+            setFeedback("error");
+          } finally {
+            setAutoBusy((current) => current === "discoveryErrorKeywords" ? null : current);
+          }
+        }, [form, savedKeywordsKey, snapshot?.revision, writable]);
+        useEffect(() => {
+          if (!ready || !writable || autoBusy !== null || normalizeWords(keywordRows).join("\n") === savedKeywordsKey) return;
+          const timer = setTimeout(() => {
+            void saveKeywords(keywordRows);
+          }, 700);
+          return () => clearTimeout(timer);
+        }, [ready, writable, autoBusy, keywordRows, savedKeywordsKey, saveKeywords]);
+        const commitDiscoveryText = useCallback(async (field, raw) => {
+          if (!writable) return;
+          const setInvalid = field === "discoveryProvider" ? setProviderInvalid : setModelInvalid;
+          if (hasControlChars(raw)) {
+            setInvalid(true);
+            return;
+          }
+          setInvalid(false);
+          const value = raw.trim();
+          if (field === "discoveryProvider") setProviderDraft(value);
+          else setModelDraft(value);
+          const saved = field === "discoveryProvider" ? config.discoveryProvider : config.discoveryModel;
+          if (value === saved) return;
+          setAutoBusy(field);
+          setFeedback(null);
+          try {
+            let accepted = false;
+            if (typeof form.set === "function") {
+              accepted = await form.set(field, value);
+            } else if (typeof form.mutate === "function") {
+              accepted = await form.mutate([{ op: "set", path: [field], value }], snapshot?.revision);
+            }
+            setFeedback(accepted ? "saved" : "error");
+          } catch {
+            setFeedback("error");
+          } finally {
+            setAutoBusy((current) => current === field ? null : current);
+          }
+        }, [config.discoveryModel, config.discoveryProvider, form, snapshot?.revision, writable]);
         const editRule = useCallback((id, patch) => {
           setRuleDrafts((previous) => previous.map((draft) => draft.id === id ? { ...draft, ...patch } : draft));
           setRulesDirty(true);
@@ -1987,6 +2217,21 @@
         const commitWords = () => {
           void saveWords(wordsRows);
         };
+        const editKeyword = (index, value) => {
+          setKeywordRows((previous) => previous.map((word, position) => position === index ? value : word));
+          setFeedback(null);
+        };
+        const addKeyword = () => {
+          setKeywordRows((previous) => [...previous, ""]);
+          setFeedback(null);
+        };
+        const removeKeyword = (index) => {
+          setKeywordRows((previous) => previous.filter((_, position) => position !== index));
+          setFeedback(null);
+        };
+        const commitKeywords = () => {
+          void saveKeywords(keywordRows);
+        };
         const overriddenWords = isOverridden(snapshot?.user, "sensitiveWords");
         const saveDiscovered = async (ops, fallback) => {
           if (!writable || pending !== null || autoBusy !== null) return;
@@ -2170,6 +2415,78 @@
             checked: config.discoveryEnabled,
             disabled: controlsDisabled,
             onChange: (next) => toggle("discoveryEnabled", next)
+          }),
+          h(DiscoveryTextRow, {
+            t,
+            baseId,
+            field: "discoveryProvider",
+            labelKey: "field.discoveryProvider.label",
+            helpKey: "field.discoveryProvider.help",
+            placeholderKey: "field.discoveryProvider.placeholder",
+            value: providerDraft,
+            invalid: providerInvalid,
+            disabled: controlsDisabled || autoBusy !== null,
+            onChange: (value) => {
+              setProviderDraft(value);
+              setFeedback(null);
+            },
+            onFocus: () => {
+              if (providerInvalid) setProviderInvalid(false);
+            },
+            onBlur: () => {
+              void commitDiscoveryText("discoveryProvider", providerDraft);
+            },
+            onKeyDown: (event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void commitDiscoveryText("discoveryProvider", providerDraft);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                setProviderDraft(config.discoveryProvider);
+                setProviderInvalid(false);
+              }
+            }
+          }),
+          h(DiscoveryTextRow, {
+            t,
+            baseId,
+            field: "discoveryModel",
+            labelKey: "field.discoveryModel.label",
+            helpKey: "field.discoveryModel.help",
+            placeholderKey: "field.discoveryModel.placeholder",
+            value: modelDraft,
+            invalid: modelInvalid,
+            disabled: controlsDisabled || autoBusy !== null,
+            onChange: (value) => {
+              setModelDraft(value);
+              setFeedback(null);
+            },
+            onFocus: () => {
+              if (modelInvalid) setModelInvalid(false);
+            },
+            onBlur: () => {
+              void commitDiscoveryText("discoveryModel", modelDraft);
+            },
+            onKeyDown: (event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void commitDiscoveryText("discoveryModel", modelDraft);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                setModelDraft(config.discoveryModel);
+                setModelInvalid(false);
+              }
+            }
+          }),
+          h(ErrorKeywordsField, {
+            t,
+            baseId,
+            rows: keywordRows,
+            disabled: controlsDisabled || autoBusy !== null,
+            onEdit: editKeyword,
+            onRemove: removeKeyword,
+            onAdd: addKeyword,
+            onCommit: commitKeywords
           }),
           h(DiscoveredField, {
             t,

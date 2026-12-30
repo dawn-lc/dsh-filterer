@@ -385,6 +385,15 @@ async function* restoreStream(source, engine, sessionKey = DEFAULT_SESSION_KEY) 
   states.clear();
 }
 const ADAPTER_ORIGINAL = /* @__PURE__ */ Symbol("dsh-filterer.adapter-original");
+function observerKeywords(observer) {
+  if (observer === void 0) return [];
+  try {
+    const keywords = observer.refusalKeywords?.();
+    return Array.isArray(keywords) ? keywords : [];
+  } catch {
+    return [];
+  }
+}
 function notifyRefusal(observer, options, sessionKey, detail) {
   if (detail === void 0) return;
   try {
@@ -392,7 +401,7 @@ function notifyRefusal(observer, options, sessionKey, detail) {
   } catch {
   }
 }
-async function* observeRefusals(source, options, sessionKey, observer) {
+async function* observeRefusals(source, options, sessionKey, observer, keywords = []) {
   let notified = false;
   const notify = (detail) => {
     if (notified || detail === void 0) return;
@@ -401,11 +410,11 @@ async function* observeRefusals(source, options, sessionKey, observer) {
   };
   try {
     for await (const chunk of source) {
-      notify(refusalDetailFromChunk(chunk));
+      notify(refusalDetailFromChunk(chunk, keywords));
       yield chunk;
     }
   } catch (error) {
-    notify(refusalDetailFromError(error));
+    notify(refusalDetailFromError(error, keywords));
     throw error;
   }
 }
@@ -432,6 +441,7 @@ function installLlmTransportProxy(ctx, getEngine, shouldFilter, sessionKeyOf = (
         }
       }
       if (!filtering && !observing) return run(options);
+      const keywords = observing ? observerKeywords(observer) : [];
       if (filtering) {
         const engine = getEngine();
         const sessionKey2 = sessionKeyOf(options);
@@ -439,10 +449,10 @@ function installLlmTransportProxy(ctx, getEngine, shouldFilter, sessionKeyOf = (
         try {
           source2 = restoreStream(run(redactRequest(options, engine, sessionKey2)), engine, sessionKey2);
         } catch (error) {
-          notifyRefusal(observer, options, sessionKey2, refusalDetailFromError(error));
+          notifyRefusal(observer, options, sessionKey2, refusalDetailFromError(error, keywords));
           throw error;
         }
-        return observing ? observeRefusals(source2, options, sessionKey2, observer) : source2;
+        return observing ? observeRefusals(source2, options, sessionKey2, observer, keywords) : source2;
       }
       let sessionKey = DEFAULT_SESSION_KEY;
       try {
@@ -453,10 +463,10 @@ function installLlmTransportProxy(ctx, getEngine, shouldFilter, sessionKeyOf = (
       try {
         source = run(options);
       } catch (error) {
-        notifyRefusal(observer, options, sessionKey, refusalDetailFromError(error));
+        notifyRefusal(observer, options, sessionKey, refusalDetailFromError(error, keywords));
         throw error;
       }
-      return observeRefusals(source, options, sessionKey, observer);
+      return observeRefusals(source, options, sessionKey, observer, keywords);
     };
   };
   const wrapAdapter = (adapter) => {

@@ -165,6 +165,9 @@ const DEFAULT_VALUE = {
   sensitiveWords: ['SECRET'],
   rules: [{ name: 'emp', pattern: 'EMP-\\d+', flags: 'g' }],
   discoveryEnabled: true,
+  discoveryProvider: '',
+  discoveryModel: '',
+  discoveryErrorKeywords: [],
   discoveredWords: [],
   persist: true,
   vaultPath: '',
@@ -450,7 +453,7 @@ test('toggles save through configForms.set and report save feedback', async () =
 
   const status = () => find(tree, node => node.props?.['data-dsh-filterer-status'] === '1')
   assert.equal(status().props.role, 'status')
-  assert.equal(textOf(status()), 'Switches, sensitive words, guidance text and paths save automatically. Rules use their own Save rules button. Storage and command settings restart the plugin.')
+  assert.equal(textOf(status()), 'Switches, sensitive words, discovery provider/model, error keywords, guidance text and paths save automatically. Rules use their own Save rules button. Storage and command settings restart the plugin.')
 
   const general = groups[0]
   const switches = collect(general, node => node.type === h.primitives.Switch)
@@ -504,10 +507,10 @@ test('auto-discovery switch saves and discovered words are reviewed in their own
   assert.equal(textOf(find(discovery, node => node.type === 'h3')), 'Auto-discovery')
   const toggle = find(discovery, node => node.type === h.primitives.Switch)
   assert.ok(toggle)
-  assert.equal(toggle.props.label, 'Auto-discover words with xAI Grok')
+  assert.equal(toggle.props.label, 'Auto-discover words from model errors')
   assert.equal(toggle.props.checked, true)
   assert.equal(toggle.props.disabled, false)
-  assert.ok(textOf(discovery).includes('the request is redacted with the current rules and sent to Grok'))
+  assert.ok(textOf(discovery).includes('is re-redacted with the current rules and sent to the extraction model'))
   toggle.props.onChange(false)
   await flush()
   same(h.calls.at(-1), ['discoveryEnabled', false])
@@ -569,6 +572,131 @@ test('the auto-discovery slot shows an empty state and locks all controls when r
   assert.ok(switches.every(node => node.props.disabled === true))
   const inputs = collect(field, node => node.type === locked.primitives.Input)
   assert.equal(inputs.length, 0, 'the review slot does not add editable inputs')
+  const group = find(tree, node => node.props?.['data-dsh-filterer-group'] === 'discovery')
+  assert.ok(group)
+  const discoveryInputs = collect(group, node => node.type === locked.primitives.Input)
+  assert.equal(discoveryInputs.length, 2)
+  assert.ok(discoveryInputs.every(node => node.props.disabled === true))
+  assert.equal(find(group, node => node.props?.['data-dsh-filterer-keywords-add'] === '1').props.disabled, true)
+})
+
+test('auto-discovery provider, model and custom model-error keywords save through their field interactions', async () => {
+  const h = mountClient({
+    value: {
+      ...DEFAULT_VALUE,
+      discoveryProvider: '',
+      discoveryModel: '',
+      discoveryErrorKeywords: ['data_inspection_failed'],
+    },
+  })
+  let tree = h.renderCard()
+  const flush = async () => {
+    for (let index = 0; index < 5; index += 1) await Promise.resolve()
+  }
+  const discoveryFieldOf = (current, name) => find(current, node => node.props?.['data-dsh-filterer-discovery-field'] === name)
+  const inputOf = (current, name) => find(discoveryFieldOf(current, name), node => node.type === h.primitives.Input)
+  const keywordsFieldOf = current => find(current, node => node.props?.['data-dsh-filterer-field'] === 'discoveryErrorKeywords')
+  const keywordInputs = current => collect(keywordsFieldOf(current), node => node.type === h.primitives.Input && node.props?.['data-dsh-filterer-keyword-input'] !== undefined)
+  const keywordValues = current => keywordInputs(current).map(node => node.props.value)
+
+  const group = find(tree, node => node.props?.['data-dsh-filterer-group'] === 'discovery')
+  assert.ok(group)
+
+  // Provider and model are ordinary text rows; blur or Enter trims and saves.
+  let providerField = discoveryFieldOf(tree, 'discoveryProvider')
+  assert.ok(providerField)
+  assert.ok(textOf(providerField).includes('Provider route used for the keyword-extraction call'))
+  let providerInput = inputOf(tree, 'discoveryProvider')
+  assert.equal(providerInput.props.id, 'test-id-discoveryProvider')
+  assert.equal(providerInput.props.value, '')
+  assert.equal(providerInput.props.placeholder, 'Auto (xAI/Grok)')
+  providerInput.props.onChange({ target: { value: ' scnet ' } })
+  tree = h.renderCard()
+  inputOf(tree, 'discoveryProvider').props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['discoveryProvider', 'scnet'])
+  assert.equal(inputOf(h.renderCard(), 'discoveryProvider').props.value, 'scnet')
+
+  let modelInput = inputOf(h.renderCard(), 'discoveryModel')
+  assert.ok(discoveryFieldOf(tree, 'discoveryModel'))
+  assert.ok(textOf(discoveryFieldOf(tree, 'discoveryModel')).includes('Leave empty to auto-select'))
+  assert.equal(modelInput.props.id, 'test-id-discoveryModel')
+  assert.equal(modelInput.props.placeholder, 'Auto')
+  modelInput.props.onChange({ target: { value: ' deepseek-v4-extract ' } })
+  tree = h.renderCard()
+  inputOf(tree, 'discoveryModel').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await flush()
+  same(h.calls.at(-1), ['discoveryModel', 'deepseek-v4-extract'])
+  assert.equal(inputOf(h.renderCard(), 'discoveryModel').props.value, 'deepseek-v4-extract')
+
+  // Escape restores the saved value once the accepted snapshot matches.
+  h.snapshot.value = { ...h.snapshot.value, discoveryProvider: 'scnet', discoveryModel: 'deepseek-v4-extract' }
+  tree = h.renderCard()
+  inputOf(tree, 'discoveryModel').props.onChange({ target: { value: 'unsaved-model' } })
+  tree = h.renderCard()
+  inputOf(tree, 'discoveryModel').props.onKeyDown({ key: 'Escape', preventDefault() {} })
+  tree = h.renderCard()
+  assert.equal(inputOf(tree, 'discoveryModel').props.value, 'deepseek-v4-extract')
+  assert.equal(h.calls.at(-1)[0], 'discoveryModel')
+
+  // Control characters are rejected inline without writing.
+  const callsBeforeInvalid = h.calls.length
+  inputOf(tree, 'discoveryProvider').props.onChange({ target: { value: 'bad\u0001route' } })
+  tree = h.renderCard()
+  inputOf(tree, 'discoveryProvider').props.onBlur()
+  await flush()
+  assert.equal(h.calls.length, callsBeforeInvalid)
+  tree = h.renderCard()
+  const providerAgain = discoveryFieldOf(tree, 'discoveryProvider')
+  assert.ok(find(providerAgain, node => node.props?.role === 'alert' && textOf(node) === 'Enter a valid value'))
+  assert.equal(inputOf(tree, 'discoveryProvider').props['aria-invalid'], true)
+  inputOf(tree, 'discoveryProvider').props.onFocus()
+  tree = h.renderCard()
+  assert.equal(find(discoveryFieldOf(tree, 'discoveryProvider'), node => node.props?.role === 'alert'), undefined)
+  inputOf(tree, 'discoveryProvider').props.onChange({ target: { value: 'scnet' } })
+  tree = h.renderCard()
+
+  // Custom model-error keywords: edit, add, remove and commit through blur/Enter.
+  let keywordsField = keywordsFieldOf(tree)
+  assert.ok(keywordsField)
+  assert.ok(textOf(keywordsField).includes('case-insensitive substring matching'))
+  same(keywordValues(tree), ['data_inspection_failed'])
+  assert.equal(keywordInputs(tree)[0].props['aria-label'], 'Custom model error keywords 1')
+  keywordInputs(tree)[0].props.onChange({ target: { value: ' data_inspection_failed ' } })
+  tree = h.renderCard()
+  keywordsFieldOf(tree).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await flush()
+  // Same normalized list: no write.
+  assert.equal(h.calls.at(-1)[0], 'discoveryModel')
+
+  keywordInputs(tree)[0].props.onChange({ target: { value: 'my-gateway-blocked' } })
+  tree = h.renderCard()
+  keywordsFieldOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['discoveryErrorKeywords', ['my-gateway-blocked']])
+
+  find(keywordsFieldOf(tree), node => node.props?.['data-dsh-filterer-keywords-add'] === '1').props.onClick()
+  tree = h.renderCard()
+  same(keywordValues(tree), ['my-gateway-blocked', ''])
+  keywordInputs(tree)[1].props.onChange({ target: { value: 'content filter' } })
+  tree = h.renderCard()
+  keywordsFieldOf(tree).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await flush()
+  same(h.calls.at(-1), ['discoveryErrorKeywords', ['my-gateway-blocked', 'content filter']])
+
+  find(keywordsFieldOf(tree), node => node.props?.['data-dsh-filterer-keyword-remove'] === 0).props.onClick()
+  tree = h.renderCard()
+  same(keywordValues(tree), ['content filter'])
+  keywordsFieldOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['discoveryErrorKeywords', ['content filter']])
+
+  find(keywordsFieldOf(tree), node => node.props?.['data-dsh-filterer-keyword-remove'] === 0).props.onClick()
+  tree = h.renderCard()
+  assert.ok(find(keywordsFieldOf(tree), node => node.props?.['data-dsh-filterer-keywords-empty'] === '1'))
+  keywordsFieldOf(tree).props.onBlur()
+  await flush()
+  same(h.calls.at(-1), ['discoveryErrorKeywords', []])
 })
 
 test('system prompt guidance can be edited, saved and restored to default', async () => {

@@ -113,11 +113,23 @@ function createConfigSchema(z: SchemasteryFactory): unknown {
     ),
     discoveryEnabled: live(
       z.boolean().default(true),
-      'When xAI is connected and a model request triggers a content-safety refusal, send the redacted request to Grok and add the keywords it returns to sensitiveWords. Disable to turn discovery off.',
+      'When an extraction model is available and a model request triggers a content-safety refusal, send the redacted request to that model and add the keywords it returns to sensitiveWords. Disable to turn discovery off.',
+    ),
+    discoveryProvider: live(
+      z.string().default(''),
+      'Provider route used for the keyword-extraction model call (for example xai or a custom provider route). Leave empty to auto-detect an xAI/Grok route.',
+    ),
+    discoveryModel: live(
+      z.string().default(''),
+      'Model used for the keyword-extraction call. Leave empty to auto-select: the refused request model when the same provider handled it, otherwise a grok model or the first available model of the provider.',
+    ),
+    discoveryErrorKeywords: live(
+      z.array(z.string()).default([]),
+      'Extra keywords that mark a model error as a content-safety refusal and trigger discovery. Matched as case-insensitive substrings against the error message and code, in addition to the built-in refusal patterns.',
     ),
     discoveredWords: live(
       z.array(z.string()).default([]),
-      'Sensitive words discovered by the xAI Grok review flow, recorded separately for later human review.',
+      'Sensitive words discovered by the keyword-extraction review flow, recorded separately for later human review.',
     ),
     persist: z.boolean().default(true)
       .description('Persist token mappings and session/workspace overrides. Changing this restarts the plugin.'),

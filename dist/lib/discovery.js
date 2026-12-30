@@ -16,9 +16,9 @@ class DiscoveryCallError extends Error {
     this.retryable = retryable;
   }
 }
-function resolveXaiRoute(ctx) {
+function listRegisteredProviders(ctx) {
   const llm = safeGet(ctx, "llm") ?? ctx?.llm;
-  if (llm === void 0 || llm === null) return void 0;
+  if (llm === void 0 || llm === null) return [];
   const candidates = [];
   const add = (id, name) => {
     if (typeof id !== "string" || id.length === 0) return;
@@ -48,11 +48,20 @@ function resolveXaiRoute(ctx) {
     }
   } catch {
   }
+  return candidates;
+}
+function resolveXaiRoute(ctx) {
+  const candidates = listRegisteredProviders(ctx);
   if (candidates.some((candidate) => candidate.id === "xai")) return "xai";
   return candidates.find((candidate) => /xai|grok/i.test(candidate.id) || candidate.name !== void 0 && /xai|grok/i.test(candidate.name))?.id;
 }
 function isXaiConnected(ctx) {
   return resolveXaiRoute(ctx) !== void 0;
+}
+function resolveDiscoveryRoute(ctx, configuredProvider) {
+  const preferred = typeof configuredProvider === "string" ? configuredProvider.trim() : "";
+  if (preferred.length === 0) return resolveXaiRoute(ctx);
+  return listRegisteredProviders(ctx).some((candidate) => candidate.id === preferred) ? preferred : void 0;
 }
 function safeGet(ctx, name) {
   try {
@@ -144,11 +153,11 @@ function normalizeKeywordList(entries) {
 function keywordListFromParsed(value) {
   if (Array.isArray(value)) return normalizeKeywordList(value);
   if (isPlainObject(value) && Array.isArray(value.keywords)) return normalizeKeywordList(value.keywords);
-  throw new Error('the Grok review response JSON must be {"keywords": [...]}');
+  throw new Error('the keyword-extraction response JSON must be {"keywords": [...]}');
 }
 function extractDiscoveryKeywords(raw) {
   if (typeof raw !== "string" || raw.trim().length === 0) {
-    throw new Error("the Grok review response was empty");
+    throw new Error("the keyword-extraction response was empty");
   }
   const trimmed = raw.trim();
   const direct = [trimmed];
@@ -180,7 +189,7 @@ function extractDiscoveryKeywords(raw) {
     }
     return keywordListFromParsed(value);
   }
-  throw new Error("the Grok review response did not contain valid JSON");
+  throw new Error("the keyword-extraction response did not contain valid JSON");
 }
 function stringList(value) {
   if (!Array.isArray(value)) return [];
@@ -206,7 +215,7 @@ function mergeDiscoveredKeywords(existingSensitive, existingDiscovered, keywords
     added
   };
 }
-class XaiDiscovery {
+class RefusalDiscovery {
   ctx;
   getConfig;
   getEngine;
@@ -233,9 +242,19 @@ class XaiDiscovery {
   canObserve() {
     if (this.disposed) return false;
     try {
-      return this.getConfig().discoveryEnabled && isXaiConnected(this.ctx);
+      const config = this.getConfig();
+      return config.discoveryEnabled === true && resolveDiscoveryRoute(this.ctx, config.discoveryProvider) !== void 0;
     } catch {
       return false;
+    }
+  }
+  /** Custom model-error keywords from the current configuration. */
+  refusalKeywords() {
+    try {
+      const keywords = this.getConfig().discoveryErrorKeywords;
+      return Array.isArray(keywords) ? keywords : [];
+    } catch {
+      return [];
     }
   }
   /** Queue a review for a refused model request. Never throws and never blocks the stream. */
@@ -261,7 +280,7 @@ class XaiDiscovery {
   }
   enqueue(task) {
     this.queue = this.queue.then(task).catch((error) => {
-      if (!this.disposed) this.warn(`xAI sensitive-word discovery failed: ${errorMessage(error)}`);
+      if (!this.disposed) this.warn(`sensitive-word discovery failed: ${errorMessage(error)}`);
     });
   }
   warn(message) {
@@ -274,34 +293,34 @@ class XaiDiscovery {
     if (this.disposed) return;
     const config = this.getConfig();
     if (!config.discoveryEnabled) return;
-    const route = resolveXaiRoute(this.ctx);
+    const route = resolveDiscoveryRoute(this.ctx, config.discoveryProvider);
     if (route === void 0) return;
     const engine = this.getEngine();
+    let model;
+    try {
+      model = await this.resolveModel(route, request, config.discoveryModel);
+    } catch (error) {
+      this.warn(`sensitive-word discovery could not resolve an extraction model: ${errorMessage(error)}`);
+      return;
+    }
+    if (model === void 0) {
+      this.warn(`sensitive-word discovery found no usable extraction model on provider "${route}"`);
+      return;
+    }
     let signature;
     try {
       signature = memoSignature(buildDiscoveryView(request));
     } catch {
       signature = void 0;
     }
+    const key = signature === void 0 ? void 0 : `${route}|${model}|${sessionKey}|${signature}`;
+    if (key !== void 0 && this.isDuplicate(key)) return;
     let view;
     try {
       const redacted = redactRequest(request, engine, sessionKey);
       view = buildDiscoveryView(redacted);
     } catch (error) {
-      this.warn(`xAI sensitive-word discovery could not redact the refused request: ${errorMessage(error)}`);
-      return;
-    }
-    const key = signature === void 0 ? void 0 : `${route}|${sessionKey}|${signature}`;
-    if (key !== void 0 && this.isDuplicate(key)) return;
-    let model;
-    try {
-      model = await this.resolveModel(route, request);
-    } catch (error) {
-      this.warn(`xAI sensitive-word discovery could not resolve a Grok model: ${errorMessage(error)}`);
-      return;
-    }
-    if (model === void 0) {
-      this.warn("xAI sensitive-word discovery found no Grok model on the xAI route");
+      this.warn(`sensitive-word discovery could not redact the refused request: ${errorMessage(error)}`);
       return;
     }
     let detailText;
@@ -316,7 +335,7 @@ class XaiDiscovery {
     if (key !== void 0) this.remember(key);
     let response;
     try {
-      response = await this.callGrok(route, model, prompt);
+      response = await this.callExtractionModel(route, model, prompt);
     } catch (error) {
       if (key !== void 0 && error instanceof DiscoveryCallError && error.retryable) this.seen.delete(key);
       throw error;
@@ -334,11 +353,13 @@ class XaiDiscovery {
       try {
         this.onSaved?.();
       } catch (error) {
-        this.warn(`xAI sensitive-word discovery saved configuration but could not refresh the filter: ${errorMessage(error)}`);
+        this.warn(`sensitive-word discovery saved configuration but could not refresh the filter: ${errorMessage(error)}`);
       }
     }
   }
-  async resolveModel(route, request) {
+  async resolveModel(route, request, configuredModel) {
+    const chosen = typeof configuredModel === "string" ? configuredModel.trim() : "";
+    if (chosen.length > 0) return chosen;
     if (isPlainObject(request) && request.provider === route && typeof request.model === "string" && request.model.length > 0) {
       return request.model;
     }
@@ -350,10 +371,10 @@ class XaiDiscovery {
     const grok = usable.find((model) => /grok/i.test(model.id));
     return (grok ?? usable[0])?.id;
   }
-  async callGrok(route, model, prompt) {
+  async callExtractionModel(route, model, prompt) {
     const llm = safeGet(this.ctx, "llm") ?? this.ctx?.llm;
     if (llm === void 0 || llm === null || typeof llm.stream !== "function") {
-      throw new DiscoveryCallError("the llm service is unavailable for the Grok review request", true);
+      throw new DiscoveryCallError("the llm service is unavailable for the extraction request", true);
     }
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -386,19 +407,19 @@ class XaiDiscovery {
           finish = chunk;
         }
       }
-      if (controller.signal.aborted) throw new DiscoveryCallError("the Grok review request timed out", true);
-      if (!isPlainObject(finish)) throw new DiscoveryCallError("the Grok review request ended without a finish chunk", true);
+      if (controller.signal.aborted) throw new DiscoveryCallError("the extraction request timed out", true);
+      if (!isPlainObject(finish)) throw new DiscoveryCallError("the extraction request ended without a finish chunk", true);
       const reason = finish.reason;
       if (isPlainObject(reason) && (reason.kind === "error" || reason.kind === "aborted")) {
         const failure = isPlainObject(reason.failure) ? reason.failure : void 0;
         const message = typeof failure?.message === "string" && failure.message.length > 0 ? failure.message : reason.kind === "aborted" ? "aborted" : "unknown error";
-        const permanent = isContentSafetyRefusalMessage(message);
-        throw new DiscoveryCallError(`the Grok review request failed: ${message}`, !permanent);
+        const permanent = isContentSafetyRefusalMessage(message, this.refusalKeywords());
+        throw new DiscoveryCallError(`the extraction request failed: ${message}`, !permanent);
       }
       return deltas.trim().length > 0 ? deltas : blocks.join("\n");
     } catch (error) {
       if (error instanceof DiscoveryCallError) throw error;
-      throw new DiscoveryCallError(`the Grok review request failed: ${errorMessage(error)}`, true);
+      throw new DiscoveryCallError(`the extraction request failed: ${errorMessage(error)}`, true);
     } finally {
       clearTimeout(timer);
       this.controllers.delete(controller);
@@ -447,12 +468,13 @@ export {
   DiscoveryCallError,
   MAX_DISCOVERY_KEYWORDS,
   MAX_DISCOVERY_KEYWORD_LENGTH,
-  XaiDiscovery,
+  RefusalDiscovery,
   buildDiscoveryPrompt,
   buildDiscoveryView,
   extractDiscoveryKeywords,
   isXaiConnected,
   mergeDiscoveredKeywords,
+  resolveDiscoveryRoute,
   resolveXaiRoute
 };
 //# sourceMappingURL=discovery.js.map

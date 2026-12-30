@@ -2,7 +2,7 @@ import { Config as ConfigSchema } from './lib/config-schema.js'
 import { readConfig, resolveStatePath, resolveVaultPath } from './lib/config.js'
 import type { Config } from './lib/config.js'
 import { registerFilterCommand, registerGuidance } from './lib/control.js'
-import { XaiDiscovery } from './lib/discovery.js'
+import { RefusalDiscovery } from './lib/discovery.js'
 import { SensitiveFilterEngine } from './lib/engine.js'
 import { RedactionMemo } from './lib/memo.js'
 import { installLlmTransportProxy } from './lib/network.js'
@@ -95,11 +95,13 @@ export function apply(ctx: any, rawConfig?: unknown): void {
     }).enabled
   }
 
-  // xAI refusal review: when an xAI route is registered and a model request is
+  // Refusal review: when an eligible extraction model is available (xAI/Grok
+  // by default, or the configured provider/model) and a model request is
   // refused by a content-safety filter, send the already-redacted request to
-  // Grok and add the keywords it returns to the sensitive-word list. Discovery
-  // is independent of the per-session filter switch; it has its own opt-out.
-  const discovery = new XaiDiscovery({
+  // that model and add the keywords it returns to the sensitive-word list.
+  // Discovery is independent of the per-session filter switch; it has its own
+  // opt-out, and custom error keywords extend the refusal detection.
+  const discovery = new RefusalDiscovery({
     ctx,
     getConfig: () => refreshConfig(),
     getEngine: () => {
@@ -110,10 +112,11 @@ export function apply(ctx: any, rawConfig?: unknown): void {
   })
   const observer: TransportObserver = {
     shouldObserve: () => discovery.canObserve(),
+    refusalKeywords: () => discovery.refusalKeywords(),
     onRefusal: (options, sessionKey, detail) => { discovery.handleRefusal(options, sessionKey, detail) },
   }
   ctx.effect(() => installLlmTransportProxy(ctx, () => engine, shouldFilter, sessionKeyOf, observer), 'dsh-filterer: model transport proxy')
-  ctx.effect(() => () => { discovery.dispose() }, 'dsh-filterer: xAI sensitive-word discovery')
+  ctx.effect(() => () => { discovery.dispose() }, 'dsh-filterer: sensitive-word discovery')
   if (currentConfig.registerCommand) registerFilterCommand(ctx, store, () => refreshConfig().enabled)
   if (currentConfig.addGuidance) registerGuidance(ctx, guidanceEnabledFor, () => refreshConfig().guidanceText)
 }

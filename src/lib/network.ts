@@ -479,11 +479,23 @@ const ADAPTER_ORIGINAL = Symbol('dsh-filterer.adapter-original')
 export interface TransportObserver {
   /** Whether a request's response should be checked for a content-safety refusal. */
   shouldObserve(options: unknown): boolean
+  /** Extra keywords that mark an error as a refusal (case-insensitive substrings). */
+  refusalKeywords?(): readonly string[]
   /**
    * Called at most once for a stream that reports a content-safety refusal.
    * Must return quickly and must not throw; it is invoked from the response path.
    */
   onRefusal(options: unknown, sessionKey: string, detail: string): void
+}
+
+function observerKeywords(observer: TransportObserver | undefined): readonly string[] {
+  if (observer === undefined) return []
+  try {
+    const keywords = observer.refusalKeywords?.()
+    return Array.isArray(keywords) ? keywords : []
+  } catch {
+    return []
+  }
 }
 
 function notifyRefusal(
@@ -510,6 +522,7 @@ async function* observeRefusals(
   options: unknown,
   sessionKey: string,
   observer: TransportObserver,
+  keywords: readonly string[] = [],
 ): AsyncGenerator<unknown> {
   let notified = false
   const notify = (detail: string | undefined): void => {
@@ -519,11 +532,11 @@ async function* observeRefusals(
   }
   try {
     for await (const chunk of source) {
-      notify(refusalDetailFromChunk(chunk))
+      notify(refusalDetailFromChunk(chunk, keywords))
       yield chunk
     }
   } catch (error) {
-    notify(refusalDetailFromError(error))
+    notify(refusalDetailFromError(error, keywords))
     throw error
   }
 }
@@ -572,6 +585,7 @@ export function installLlmTransportProxy(
         }
       }
       if (!filtering && !observing) return run(options)
+      const keywords = observing ? observerKeywords(observer) : []
 
       if (filtering) {
         const engine = getEngine()
@@ -580,10 +594,10 @@ export function installLlmTransportProxy(
         try {
           source = restoreStream(run(redactRequest(options, engine, sessionKey)), engine, sessionKey)
         } catch (error) {
-          notifyRefusal(observer as TransportObserver, options, sessionKey, refusalDetailFromError(error))
+          notifyRefusal(observer as TransportObserver, options, sessionKey, refusalDetailFromError(error, keywords))
           throw error
         }
-        return observing ? observeRefusals(source, options, sessionKey, observer as TransportObserver) : source
+        return observing ? observeRefusals(source, options, sessionKey, observer as TransportObserver, keywords) : source
       }
 
       let sessionKey = DEFAULT_SESSION_KEY
@@ -596,10 +610,10 @@ export function installLlmTransportProxy(
       try {
         source = run(options)
       } catch (error) {
-        notifyRefusal(observer as TransportObserver, options, sessionKey, refusalDetailFromError(error))
+        notifyRefusal(observer as TransportObserver, options, sessionKey, refusalDetailFromError(error, keywords))
         throw error
       }
-      return observeRefusals(source, options, sessionKey, observer as TransportObserver)
+      return observeRefusals(source, options, sessionKey, observer as TransportObserver, keywords)
     }
   }
 

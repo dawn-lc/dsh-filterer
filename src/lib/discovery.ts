@@ -1,13 +1,15 @@
 /**
  * Auto-discovery of missing sensitive words from content-safety refusals.
  *
- * When xAI is connected and a model request triggers a content-safety
- * refusal, the refused request is copied through the current redaction scheme
- * and sent to xAI's Grok endpoint with a strict JSON instruction. Grok is
- * asked to ignore the already-redacted PUA IDs and return literal keywords
- * that should be redacted. Returned keywords are de-duplicated and merged into
- * `sensitiveWords`; the newly added words are also recorded in the separate
- * `discoveredWords` slot for later human review.
+ * When an extraction model is available and a model request triggers a
+ * content-safety refusal, the refused request is copied through the current
+ * redaction scheme and sent to that model (an xAI/Grok route by default, or
+ * the provider and model chosen in the configuration) with a strict JSON
+ * instruction. The extraction model is asked to ignore the already-redacted
+ * PUA IDs and return literal keywords that should be redacted. Returned
+ * keywords are de-duplicated and merged into `sensitiveWords`; the newly added
+ * words are also recorded in the separate `discoveredWords` slot for later
+ * human review.
  *
  * The review call itself is marked via `DISCOVERY_CALL` so the transport
  * proxy never redacts it and never observes it as a user request.
@@ -20,21 +22,21 @@ import { markDiscoveryCall, isContentSafetyRefusalMessage } from './refusal.js'
 import { redactRequest } from './network.js'
 import { errorMessage, isPlainObject } from './util.js'
 
-/** Largest number of keywords accepted from one Grok review. */
+/** Largest number of keywords accepted from one review. */
 export const MAX_DISCOVERY_KEYWORDS = 100
-/** Longest single keyword accepted from Grok. */
+/** Longest single keyword accepted from the extraction model. */
 export const MAX_DISCOVERY_KEYWORD_LENGTH = 200
 const DEFAULT_REVIEW_TIMEOUT_MS = 120_000
 const DEFAULT_SEEN_TTL_MS = 30 * 60 * 1000
 const DEFAULT_MAX_TRACKED = 256
 
-export interface XaiDiscoveryOptions {
+export interface RefusalDiscoveryOptions {
   ctx: any
   getConfig: () => Config
   getEngine: () => SensitiveFilterEngine
   /** Called after a successful config write so the caller can refresh its engine immediately. */
   onSaved?: () => void
-  /** Abort one Grok review after this many milliseconds. */
+  /** Abort one extraction call after this many milliseconds. */
   timeoutMs?: number
   /** Identical refusals are reviewed at most once within this window. */
   seenTtlMs?: number
@@ -42,7 +44,7 @@ export interface XaiDiscoveryOptions {
   now?: () => number
 }
 
-/** Failure of the internal Grok review call. `retryable` allows the same request to be reviewed again. */
+/** Failure of the internal keyword-extraction call. `retryable` allows the same request to be reviewed again. */
 export class DiscoveryCallError extends Error {
   readonly retryable: boolean
 
@@ -58,14 +60,10 @@ interface ProviderCandidate {
   name?: string
 }
 
-/**
- * Find a registered xAI route. The shipped route is `xai`; a custom pi-ai
- * route whose id or display name names xAI/Grok is also accepted so gateway
- * setups work without hard-coding the route key.
- */
-export function resolveXaiRoute(ctx: any): string | undefined {
+/** Registered llm routes in registration order, with the raw adapter map as a fallback. */
+function listRegisteredProviders(ctx: any): ProviderCandidate[] {
   const llm = safeGet(ctx, 'llm') ?? ctx?.llm
-  if (llm === undefined || llm === null) return undefined
+  if (llm === undefined || llm === null) return []
   const candidates: ProviderCandidate[] = []
   const add = (id: unknown, name?: unknown): void => {
     if (typeof id !== 'string' || id.length === 0) return
@@ -97,8 +95,18 @@ export function resolveXaiRoute(ctx: any): string | undefined {
       }
     }
   } catch {
-    // A missing registry simply means no xAI route can be detected.
+    // A missing registry simply means no route can be detected.
   }
+  return candidates
+}
+
+/**
+ * Find a registered xAI route. The shipped route is `xai`; a custom pi-ai
+ * route whose id or display name names xAI/Grok is also accepted so gateway
+ * setups work without hard-coding the route key.
+ */
+export function resolveXaiRoute(ctx: any): string | undefined {
+  const candidates = listRegisteredProviders(ctx)
   if (candidates.some(candidate => candidate.id === 'xai')) return 'xai'
   return candidates.find(candidate =>
     /xai|grok/i.test(candidate.id) || (candidate.name !== undefined && /xai|grok/i.test(candidate.name)))?.id
@@ -107,6 +115,16 @@ export function resolveXaiRoute(ctx: any): string | undefined {
 /** Whether this profile currently has a registered xAI route. */
 export function isXaiConnected(ctx: any): boolean {
   return resolveXaiRoute(ctx) !== undefined
+}
+
+/**
+ * Resolve the provider route used for keyword extraction. An explicit route
+ * must be registered; an empty one falls back to xAI/Grok auto-detection.
+ */
+export function resolveDiscoveryRoute(ctx: any, configuredProvider?: string): string | undefined {
+  const preferred = typeof configuredProvider === 'string' ? configuredProvider.trim() : ''
+  if (preferred.length === 0) return resolveXaiRoute(ctx)
+  return listRegisteredProviders(ctx).some(candidate => candidate.id === preferred) ? preferred : undefined
 }
 
 function safeGet(ctx: any, name: string): any {
@@ -118,9 +136,9 @@ function safeGet(ctx: any, name: string): any {
 }
 
 /**
- * Content-bearing view of the redacted request that is shown to Grok. The
+ * Content-bearing view of the redacted request that is shown to the extraction model. The
  * provider/model routing, replay state and other internal protocol fields are
- * intentionally omitted; only the prompt content Grok must review is sent.
+ * intentionally omitted; only the prompt content the model must review is sent.
  */
 export function buildDiscoveryView(redactedRequest: unknown): unknown {
   if (!isPlainObject(redactedRequest)) return { request: redactedRequest }
@@ -151,7 +169,7 @@ const DISCOVERY_INSTRUCTIONS = [
   '4. Return ONLY a JSON object with this exact shape: {"keywords": ["keyword one", "keyword two"]}. Use an empty array when no keyword qualifies. Do not use markdown fences or add any other text.',
 ]
 
-/** Build the self-contained user prompt for Grok from the redacted request view. */
+/** Build the self-contained user prompt for the extraction model from the redacted request view. */
 export function buildDiscoveryPrompt(view: unknown, detail?: string): string {
   let body: string
   try {
@@ -211,18 +229,18 @@ function normalizeKeywordList(entries: readonly unknown[]): string[] {
 function keywordListFromParsed(value: unknown): string[] {
   if (Array.isArray(value)) return normalizeKeywordList(value)
   if (isPlainObject(value) && Array.isArray(value.keywords)) return normalizeKeywordList(value.keywords)
-  throw new Error('the Grok review response JSON must be {"keywords": [...]}')
+  throw new Error('the keyword-extraction response JSON must be {"keywords": [...]}')
 }
 
 /**
- * Parse Grok's JSON response into normalised keywords. Accepts a bare JSON
+ * Parse the extraction model's JSON response into normalised keywords. Accepts a bare JSON
  * array or `{"keywords": [...]}`, tolerates fenced code blocks and surrounding
  * prose, drops placeholder/control-character/oversized entries, and removes
  * duplicates within the response.
  */
 export function extractDiscoveryKeywords(raw: string): string[] {
   if (typeof raw !== 'string' || raw.trim().length === 0) {
-    throw new Error('the Grok review response was empty')
+    throw new Error('the keyword-extraction response was empty')
   }
   const trimmed = raw.trim()
   const direct: string[] = [trimmed]
@@ -257,7 +275,7 @@ export function extractDiscoveryKeywords(raw: string): string[] {
     }
     return keywordListFromParsed(value)
   }
-  throw new Error('the Grok review response did not contain valid JSON')
+  throw new Error('the keyword-extraction response did not contain valid JSON')
 }
 
 /** Normalise a raw word list from configuration without trimming existing values. */
@@ -305,12 +323,12 @@ export function mergeDiscoveredKeywords(
 }
 
 /**
- * Owns refusal review jobs: redact the refused request, call Grok, parse the
- * JSON keywords, merge them into configuration and record new words in the
- * review slot. Jobs run sequentially and every failure is contained so the
- * user's model stream is never affected.
+ * Owns refusal review jobs: redact the refused request, call the configured
+ * extraction provider/model, parse the JSON keywords, merge them into
+ * configuration and record new words in the review slot. Jobs run sequentially
+ * and every failure is contained so the user's model stream is never affected.
  */
-export class XaiDiscovery {
+export class RefusalDiscovery {
   private readonly ctx: any
   private readonly getConfig: () => Config
   private readonly getEngine: () => SensitiveFilterEngine
@@ -324,7 +342,7 @@ export class XaiDiscovery {
   private queue: Promise<void> = Promise.resolve()
   private disposed = false
 
-  constructor(options: XaiDiscoveryOptions) {
+  constructor(options: RefusalDiscoveryOptions) {
     this.ctx = options.ctx
     this.getConfig = options.getConfig
     this.getEngine = options.getEngine
@@ -339,9 +357,21 @@ export class XaiDiscovery {
   canObserve(): boolean {
     if (this.disposed) return false
     try {
-      return this.getConfig().discoveryEnabled && isXaiConnected(this.ctx)
+      const config = this.getConfig()
+      return config.discoveryEnabled === true
+        && resolveDiscoveryRoute(this.ctx, config.discoveryProvider) !== undefined
     } catch {
       return false
+    }
+  }
+
+  /** Custom model-error keywords from the current configuration. */
+  refusalKeywords(): readonly string[] {
+    try {
+      const keywords = this.getConfig().discoveryErrorKeywords
+      return Array.isArray(keywords) ? keywords : []
+    } catch {
+      return []
     }
   }
 
@@ -372,7 +402,7 @@ export class XaiDiscovery {
 
   private enqueue(task: () => Promise<void>): void {
     this.queue = this.queue.then(task).catch((error: unknown) => {
-      if (!this.disposed) this.warn(`xAI sensitive-word discovery failed: ${errorMessage(error)}`)
+      if (!this.disposed) this.warn(`sensitive-word discovery failed: ${errorMessage(error)}`)
     })
   }
 
@@ -388,39 +418,41 @@ export class XaiDiscovery {
     if (this.disposed) return
     const config = this.getConfig()
     if (!config.discoveryEnabled) return
-    const route = resolveXaiRoute(this.ctx)
+    const route = resolveDiscoveryRoute(this.ctx, config.discoveryProvider)
     if (route === undefined) return
 
     const engine = this.getEngine()
+    let model: string | undefined
+    try {
+      model = await this.resolveModel(route, request, config.discoveryModel)
+    } catch (error) {
+      this.warn(`sensitive-word discovery could not resolve an extraction model: ${errorMessage(error)}`)
+      return
+    }
+    if (model === undefined) {
+      this.warn(`sensitive-word discovery found no usable extraction model on provider "${route}"`)
+      return
+    }
+
     // De-duplicate on the original request content: the redacted view changes
     // as soon as discovery adds words to the rules, while the same refused
-    // request must not be reviewed again after a successful merge.
+    // request must not be reviewed again after a successful merge. Switching
+    // the extraction provider or model starts a new review scope.
     let signature: string | undefined
     try {
       signature = memoSignature(buildDiscoveryView(request))
     } catch {
       signature = undefined
     }
+    const key = signature === undefined ? undefined : `${route}|${model}|${sessionKey}|${signature}`
+    if (key !== undefined && this.isDuplicate(key)) return
+
     let view: unknown
     try {
       const redacted = redactRequest(request, engine, sessionKey)
       view = buildDiscoveryView(redacted)
     } catch (error) {
-      this.warn(`xAI sensitive-word discovery could not redact the refused request: ${errorMessage(error)}`)
-      return
-    }
-    const key = signature === undefined ? undefined : `${route}|${sessionKey}|${signature}`
-    if (key !== undefined && this.isDuplicate(key)) return
-
-    let model: string | undefined
-    try {
-      model = await this.resolveModel(route, request)
-    } catch (error) {
-      this.warn(`xAI sensitive-word discovery could not resolve a Grok model: ${errorMessage(error)}`)
-      return
-    }
-    if (model === undefined) {
-      this.warn('xAI sensitive-word discovery found no Grok model on the xAI route')
+      this.warn(`sensitive-word discovery could not redact the refused request: ${errorMessage(error)}`)
       return
     }
 
@@ -437,7 +469,7 @@ export class XaiDiscovery {
 
     let response: string
     try {
-      response = await this.callGrok(route, model, prompt)
+      response = await this.callExtractionModel(route, model, prompt)
     } catch (error) {
       if (key !== undefined && error instanceof DiscoveryCallError && error.retryable) this.seen.delete(key)
       throw error
@@ -456,12 +488,14 @@ export class XaiDiscovery {
       try {
         this.onSaved?.()
       } catch (error) {
-        this.warn(`xAI sensitive-word discovery saved configuration but could not refresh the filter: ${errorMessage(error)}`)
+      this.warn(`sensitive-word discovery saved configuration but could not refresh the filter: ${errorMessage(error)}`)
       }
     }
   }
 
-  private async resolveModel(route: string, request: unknown): Promise<string | undefined> {
+  private async resolveModel(route: string, request: unknown, configuredModel: string): Promise<string | undefined> {
+    const chosen = typeof configuredModel === 'string' ? configuredModel.trim() : ''
+    if (chosen.length > 0) return chosen
     if (isPlainObject(request) && request.provider === route && typeof request.model === 'string' && request.model.length > 0) {
       return request.model
     }
@@ -475,10 +509,10 @@ export class XaiDiscovery {
     return (grok ?? usable[0])?.id
   }
 
-  private async callGrok(route: string, model: string, prompt: string): Promise<string> {
+  private async callExtractionModel(route: string, model: string, prompt: string): Promise<string> {
     const llm = safeGet(this.ctx, 'llm') ?? this.ctx?.llm
     if (llm === undefined || llm === null || typeof llm.stream !== 'function') {
-      throw new DiscoveryCallError('the llm service is unavailable for the Grok review request', true)
+      throw new DiscoveryCallError('the llm service is unavailable for the extraction request', true)
     }
     const controller = new AbortController()
     const timer = setTimeout(() => {
@@ -512,21 +546,21 @@ export class XaiDiscovery {
           finish = chunk
         }
       }
-      if (controller.signal.aborted) throw new DiscoveryCallError('the Grok review request timed out', true)
-      if (!isPlainObject(finish)) throw new DiscoveryCallError('the Grok review request ended without a finish chunk', true)
+      if (controller.signal.aborted) throw new DiscoveryCallError('the extraction request timed out', true)
+      if (!isPlainObject(finish)) throw new DiscoveryCallError('the extraction request ended without a finish chunk', true)
       const reason = finish.reason
       if (isPlainObject(reason) && (reason.kind === 'error' || reason.kind === 'aborted')) {
         const failure = isPlainObject(reason.failure) ? reason.failure : undefined
         const message = typeof failure?.message === 'string' && failure.message.length > 0
           ? failure.message
           : reason.kind === 'aborted' ? 'aborted' : 'unknown error'
-        const permanent = isContentSafetyRefusalMessage(message)
-        throw new DiscoveryCallError(`the Grok review request failed: ${message}`, !permanent)
+        const permanent = isContentSafetyRefusalMessage(message, this.refusalKeywords())
+        throw new DiscoveryCallError(`the extraction request failed: ${message}`, !permanent)
       }
       return deltas.trim().length > 0 ? deltas : blocks.join('\n')
     } catch (error) {
       if (error instanceof DiscoveryCallError) throw error
-      throw new DiscoveryCallError(`the Grok review request failed: ${errorMessage(error)}`, true)
+      throw new DiscoveryCallError(`the extraction request failed: ${errorMessage(error)}`, true)
     } finally {
       clearTimeout(timer)
       this.controllers.delete(controller)
